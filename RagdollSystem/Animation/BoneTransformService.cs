@@ -1,6 +1,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// Synced from FFXIV-CombatSimulator (CombatSimulator/Animation/BoneTransformService.cs) by tools/Sync-FromCombatSim.ps1: edit it there, not here.
 
 using System;
 using System.Collections.Generic;
@@ -27,6 +28,12 @@ public unsafe class BoneTransformService : IDisposable
     /// <summary>Fired each frame during the render hook. Consumers subscribe here to apply bone modifications.</summary>
     public event Action? OnRenderFrame;
 
+    /// <summary>Final bone adjustments after animation/ragdoll/stage modifiers, before pose observers.</summary>
+    public event Action? OnFinalPoseModifiers;
+
+    /// <summary>Read-only observers run after every plugin bone modifier, before native submission.</summary>
+    public event Action? OnPosePrepared;
+
     public BoneTransformService(IGameInteropProvider gameInterop, ISigScanner sigScanner, IPluginLog log)
     {
         this.log = log;
@@ -49,11 +56,29 @@ public unsafe class BoneTransformService : IDisposable
     {
         try
         {
-            OnRenderFrame?.Invoke();
+            Core.FrameCostMeter.InvokeTimed(OnRenderFrame);
         }
         catch (Exception ex)
         {
             log.Error(ex, "BoneTransformService: Error in render frame callback");
+        }
+
+        try
+        {
+            Core.FrameCostMeter.InvokeTimed(OnFinalPoseModifiers);
+        }
+        catch (Exception ex)
+        {
+            log.Error(ex, "BoneTransformService: Error in final pose modifier");
+        }
+
+        try
+        {
+            Core.FrameCostMeter.InvokeTimed(OnPosePrepared);
+        }
+        catch (Exception ex)
+        {
+            log.Error(ex, "BoneTransformService: Error in read-only pose observer");
         }
 
         return renderHook!.Original(a1, a2, a3, a4);
@@ -62,17 +87,17 @@ public unsafe class BoneTransformService : IDisposable
     /// <summary>
     /// Get the body skeleton pose for a character. Returns null if unavailable.
     /// </summary>
-    public SkeletonAccess? TryGetSkeleton(nint characterAddress)
+    public SkeletonAccess? TryGetSkeleton(nint characterAddress, bool synchronizePose = false)
     {
         if (characterAddress == nint.Zero) return null;
         var gameObj = (GameObject*)characterAddress;
         if (gameObj->DrawObject == null) return null;
-        return TryGetSkeletonFromCharBase((CharacterBase*)gameObj->DrawObject);
+        return TryGetSkeletonFromCharBase((CharacterBase*)gameObj->DrawObject, synchronizePose);
     }
 
     /// <summary>Build skeleton access directly from a draw object's CharacterBase (e.g. a weapon's
     /// own draw object, which has its own skeleton). Null if the pose isn't readable.</summary>
-    public SkeletonAccess? TryGetSkeletonFromCharBase(CharacterBase* charBase)
+    public SkeletonAccess? TryGetSkeletonFromCharBase(CharacterBase* charBase, bool synchronizePose = false)
     {
         if (charBase == null) return null;
         var skeleton = charBase->Skeleton;
@@ -81,6 +106,7 @@ public unsafe class BoneTransformService : IDisposable
         var partial = &skeleton->PartialSkeletons[0];
         var pose = partial->GetHavokPose(0);
         if (pose == null || pose->Skeleton == null) return null;
+        if (pose->ModelInSync == 0 && synchronizePose) pose->SyncModelSpace();
         if (pose->ModelInSync == 0) return null;
 
         var havokSkel = pose->Skeleton;
@@ -102,7 +128,7 @@ public unsafe class BoneTransformService : IDisposable
     /// Preserves physics by never touching LocalPose.
     /// Returns modification result for further processing (head follow, partial skeleton propagation).
     /// </summary>
-    public BoneModificationResult ApplyRotationDeltas(
+    internal BoneModificationResult ApplyRotationDeltas(
         SkeletonAccess skel,
         Dictionary<int, Quaternion> deltas,
         HashSet<int>? skipBones = null)
@@ -178,7 +204,7 @@ public unsafe class BoneTransformService : IDisposable
     /// Write a bone's ModelPose transform directly and update accumulated delta tracking.
     /// Use this for custom bone handling (e.g., head follow modes).
     /// </summary>
-    public void WriteBoneTransform(
+    internal void WriteBoneTransform(
         SkeletonAccess skel,
         int boneIndex,
         Vector3 newPos,
@@ -210,7 +236,7 @@ public unsafe class BoneTransformService : IDisposable
     /// Propagate a connection bone's changes to all partial skeletons whose root matches the given bone name.
     /// Required for bones like j_kao (head) that are connection points between body and face skeletons.
     /// </summary>
-    public void PropagateToPartialSkeletons(
+    internal void PropagateToPartialSkeletons(
         SkeletonAccess skel,
         int boneIndex,
         string boneName,
@@ -297,6 +323,20 @@ public unsafe class BoneTransformService : IDisposable
         return -1;
     }
 
+    /// <summary>A bone's world-space position by index in a skeleton already looked up (callers that read many bones
+    /// every frame resolve the indices once with <see cref="ResolveBoneIndex"/>). Null when out of range.</summary>
+    public Vector3? GetBoneWorldPos(SkeletonAccess ns, int idx)
+    {
+        if (idx < 0 || idx >= ns.BoneCount) return null;
+        var skeleton = ns.CharBase->Skeleton;
+        if (skeleton == null) return null;
+        var skelPos = new Vector3(skeleton->Transform.Position.X, skeleton->Transform.Position.Y, skeleton->Transform.Position.Z);
+        var skelRot = new Quaternion(skeleton->Transform.Rotation.X, skeleton->Transform.Rotation.Y,
+            skeleton->Transform.Rotation.Z, skeleton->Transform.Rotation.W);
+        ref var mt = ref ns.Pose->ModelPose.Data[idx];
+        return skelPos + Vector3.Transform(new Vector3(mt.Translation.X, mt.Translation.Y, mt.Translation.Z), skelRot);
+    }
+
     /// <summary>
     /// Get a bone's world-space position for any character by address and bone name.
     /// Returns null if the skeleton is unavailable or the bone is not found.
@@ -366,6 +406,8 @@ public unsafe class BoneTransformService : IDisposable
     public void Dispose()
     {
         OnRenderFrame = null;
+        OnFinalPoseModifiers = null;
+        OnPosePrepared = null;
         renderHook?.Dispose();
     }
 }
@@ -378,42 +420,4 @@ public unsafe struct SkeletonAccess
     public FFXIVClientStructs.Havok.Animation.Rig.hkaSkeleton* HavokSkeleton;
     public int BoneCount;
     public int ParentCount;
-}
-
-/// <summary>Result of applying bone modifications. Contains originals and accumulated deltas for further processing.</summary>
-public class BoneModificationResult
-{
-    public Vector3[] OriginalPositions;
-    public Quaternion[] OriginalRotations;
-    public Quaternion[] AccumulatedDeltas;
-    public bool[] HasAccumulated;
-
-    public BoneModificationResult(int boneCount)
-    {
-        OriginalPositions = new Vector3[boneCount];
-        OriginalRotations = new Quaternion[boneCount];
-        AccumulatedDeltas = new Quaternion[boneCount];
-        HasAccumulated = new bool[boneCount];
-    }
-
-    /// <summary>
-    /// Prepare this instance for reuse across frames without reallocating.
-    /// OriginalPositions/OriginalRotations are fully overwritten by the caller each frame,
-    /// and AccumulatedDeltas is only read where HasAccumulated is set, so only the
-    /// HasAccumulated flags need clearing. Grows the backing arrays if boneCount increased.
-    /// </summary>
-    public void Reset(int boneCount)
-    {
-        if (HasAccumulated.Length < boneCount)
-        {
-            OriginalPositions = new Vector3[boneCount];
-            OriginalRotations = new Quaternion[boneCount];
-            AccumulatedDeltas = new Quaternion[boneCount];
-            HasAccumulated = new bool[boneCount];
-        }
-        else
-        {
-            Array.Clear(HasAccumulated, 0, boneCount);
-        }
-    }
 }

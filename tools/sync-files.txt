@@ -1,0 +1,52 @@
+# Files copied verbatim from FFXIV-CombatSimulator by tools/Sync-FromCombatSim.ps1.
+# One path per line, relative to the CombatSimulator/ project folder there and to RagdollSystem/ here.
+# .cs files get the namespace rewrite (CombatSimulator -> RagdollSystem) and a "synced" marker line;
+# every other file is copied byte for byte. Do not edit these files here: change them in Combat Simulator,
+# commit there, then run the script with that commit. Never list anything under Dev/Experimental.
+
+# The library's namespaces for the whole plugin
+AdvancedRagdollUsings.cs
+
+# Dalamud services and the area-change guard
+Core/Services.cs
+Core/AreaChange.cs
+Core/FrameCostMeter.cs
+
+# The ragdoll host (the game side of AdvancedRagdoll)
+Animation/RagdollController.cs
+Animation/RagdollDeathGuidance.cs
+Animation/BoneTransformService.cs
+Animation/FfxivHumanoidProfile.cs
+Animation/WorldCollisionMesh.cs
+Animation/ModelGeometryData.cs
+Animation/RenderedGeometryDecoder.cs
+Animation/RenderedRaceDeformation.cs
+Animation/StructuralMeshSampler.cs
+Animation/Hair/HairMeshDecoder.cs
+Animation/CollapseProfiles/CollapseProfileBook.cs
+Animation/SurfaceProfiles/CharacterSurfaceProfileBook.cs
+Animation/Hosting/ConfigRagdollSettings.cs
+Animation/Hosting/FfxivRagdollHost.cs
+Animation/Hosting/FfxivWeaponDropHost.cs
+Animation/Hosting/FfxivMeshSource.cs
+Animation/Hosting/FfxivMeshSource.Mdl.cs
+Animation/Hosting/FfxivMeshSource.ModelGeometryData.cs
+Animation/Hosting/FfxivMeshSource.RenderedGeometry.cs
+Animation/Hosting/FfxivMeshSource.RenderedPartials.cs
+Animation/Hosting/FfxivMeshSource.SoftTissueMesh.cs
+Animation/Hosting/FfxivMeshSource.StructuralFit.cs
+Animation/Hosting/FfxivMeshSource.WeaponMesh.cs
+Resources/Sheets/HairMakeTypeSheet.cs
+
+# Dropped weapons, armour detachment (the clones and their physics), Glamourer, the movement hook
+Animation/WeaponDropController.cs
+Animation/DismembermentController.cs
+Animation/DismembermentController.RealAttachment.cs
+Dev/KoStripController.cs
+Integration/GlamourerIpc.cs
+Safety/MovementBlockHook.cs
+
+# Embedded data
+Resources/CharacterSurfaceProfiles.json
+Resources/CharacterSurfaceProfiles.md
+Resources/CollapseProfiles/leg_extensor_failure_forward.json

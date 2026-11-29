@@ -1,6 +1,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// Synced from FFXIV-CombatSimulator (CombatSimulator/Animation/DismembermentController.cs) by tools/Sync-FromCombatSim.ps1: edit it there, not here.
 
 using System;
 using System.Collections.Generic;
@@ -8,11 +9,12 @@ using System.Numerics;
 using System.Text;
 using BepuPhysics;
 using BepuPhysics.Collidables;
+using AdvancedRagdoll.Attachment;
 using BepuPhysics.Constraints;
-using BepuUtilities;
 using BepuUtilities.Memory;
 using RagdollSystem.Integration;
-using Dalamud.Game.ClientState.Conditions;
+using RagdollSystem.Animation.SurfaceProfiles;
+using AdvancedRagdoll.MeshVolume;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
@@ -33,12 +35,19 @@ namespace RagdollSystem.Animation;
 /// a rigid body (reusing the weapon-drop pattern) so the visible limb tumbles to the ground. The body
 /// side hides the same limb separately (RagdollController.HideLimbSubtree), so it looks severed.
 /// </summary>
-public unsafe class GearDropController : IDisposable
+public unsafe partial class DismembermentController : IDisposable
 {
     private readonly BoneTransformService boneService;
     private readonly GlamourerIpc glamourerIpc;
+    // Plays the combat death animation on a severed head's clone (the combat simulator's AnimationController); null:
+    // the clone keeps the pose it was spawned in.
+    private readonly Action<nint>? playCloneDeathAnimation;
     private readonly IObjectTable objectTable;
     private readonly Configuration config;
+    // What the local simulation's contact callbacks read on the physics worker threads: a copy of the
+    // settings taken before each step, never the Configuration itself.
+    private readonly HostSettings contactSettings = new();
+    private Hosting.ConfigRagdollSettings? contactSettingsSource;
     private readonly IPluginLog log;
 
     // Limb physics proxy (one capsule shape shared by all limb bodies). Generic limb-sized chunk.
@@ -46,7 +55,12 @@ public unsafe class GearDropController : IDisposable
     private const float LimbHalfLength = 0.14f;
     private const float LimbMass = 4f;
     private const float GearPieceMass = 0.4f; // dropped hat/accessory mass (light; body shell overrides)
+    private const float GearAutoExpireFadeFraction = 0.25f; // auto-recycle: fade over the final quarter of the lifetime
     private const int MaxPendingFrames = 120;
+    private const int GlamourRetryFrames = 6;
+    private const int GlamourFinalGraceFrames = 30;
+    private const int GlamourDrawStableFrames = 3;
+    private const int GlamourFallbackStableFrames = 12;
     // A clone is drawn (per the original timing) but its limb bone may not resolve immediately
     // on a cold model load. Keep it hidden until the bone appears; only after this many frames
     // (~10s) do we conclude the wrong/placeholder model was built and drop the clone.
@@ -55,15 +69,6 @@ public unsafe class GearDropController : IDisposable
     private const uint CloneSlotEndExclusive = 249;
     private const int ReservedPlayerCloneSlots = 16; // headroom for a full KO strip (up to 7 gear) + PC dismember
     private const int CloneSlotReuseCooldownFrames = 30;
-    // Armed clones are native GameObjects that can't be safely touched/deleted mid zone-transition
-    // (the game's own teardown of local actors during a territory change can crash on them
-    // regardless of what our own cleanup code does or doesn't touch — a race in the engine, not
-    // something we can fully synchronize around). Auto-expiring them well before a player would
-    // typically get around to teleporting/leaving a duty shrinks that exposure window a lot, even
-    // though it can't close it entirely. Duration is user-configurable (Configuration.
-    // KoStripCloneAutoExpireSeconds) since it trades that safety margin against how long the
-    // dropped-gear effect stays visible.
-    private const float CloneAutoExpireFadeFraction = 0.25f; // fade out over the final quarter of the lifetime
     private const float GearGroundClearance = 0.012f;
     private const float GearHatGroundClearance = 0.024f;
     private const float GearGroundVisualSkin = 0.006f;
@@ -77,21 +82,13 @@ public unsafe class GearDropController : IDisposable
     private const float GearLegsHandoffSlip = 0.06f;
     private const float GearBodyVisualBindSlip = 0.12f;
     private const float GearLegsVisualBindSlip = 0.07f;
-    // Auto cloth hold (event-driven release). Presets pick a rest dwell + safety cap; slide-to-floor
-    // slides down until the garment reaches the ground. All frame counts are 60fps-equivalent.
-    private const int ClothHoldPresetQuick = 0;
-    private const int ClothHoldPresetNatural = 1;
-    private const int ClothHoldPresetClingy = 2;
-    private const int ClothHoldPresetSlideToFloor = 3;
-    private const int ClothHoldPresetVisualOnly = 4;
+    // Cloth hold (event-driven release). Stored preset ints: 1 Natural (release once the body settles) and
+    // 5 Visual only (enhanced), which never arms and is handled by the real-attachment path. Any other
+    // value behaves as Natural. All frame counts are 60fps-equivalent.
+    private const int ClothHoldPresetVisualEnhanced = 5;
+    private const bool StayOnBodyUsesTether = true;
     private const int ClothHoldMinFrames = 18;             // always attach at least ~0.3s
     private const float ClothHoldRestSpeed = 0.15f;        // anchor speed (m/s) below which the body is "settled"
-    private const float ClothHoldSlideSpeed = 0.20f;       // slide-to-floor descent speed (m/s)
-    private const float ClothHoldSlideEaseFrames = 60f;    // ease in to full slide speed over ~1s
-    private const float ClothHoldVisualOnlySlideSpeed = 0.07f;       // slower visual-only descent (m/s)
-    private const float ClothHoldVisualOnlySlideEaseFrames = 150f;   // ease in over ~2.5s
-    private const float ClothHoldSlideMaxDrop = 0.8f;      // slide-to-floor: release after this far even without a floor hit
-    private const float ClothHoldFloorMargin = 0.02f;
     private const int MdlStringTableHeaderSize = 8;
     private const int MdlModelHeaderSize = 56;
     private const int MdlElementIdSize = 32;
@@ -114,49 +111,6 @@ public unsafe class GearDropController : IDisposable
     private const float BodyGarmentPoseGuideShoulderForce = 0.70f;
     private const float BodyGarmentPoseGuideArmForce = 0.42f;
 
-    // === Garment tube model (experimental, slot-1 upper garment) ===
-    // Three rings of TubeRingSegments boxes each, wrapping the corpse spine capsules. The rings drive the
-    // spine bones; sleeves/skirt follow via the normal parent-propagation in DriveGarmentRigBones.
-    private const int TubeRingSegments = 6;
-    private const float TubeRingClearance = 0.02f;    // cloth stand-off past the body capsule (m)
-    private const float TubeRingRadialHalf = 0.013f;  // panel thickness half-extent (m)
-    private const float TubeRingAxialHalf = 0.055f;   // panel height half-extent along the spine (m)
-    private const float TubeEdgeFrequency = 15f;      // distance-limit spring stiffness
-    private const float TubeEdgeDamping = 1.5f;
-    private const float TubeRingFrameSmooth = 0.35f;  // per-frame slerp toward the fresh ring frame
-    // Ring definitions: (spine bone driven, bone toward which the ring axis points, ring radius).
-    // The radii are authored against the STOCK body — they sit proud of the stock capsules, because a
-    // clothed torso is fatter than the crude capsule the physics uses. A rig whose profile changes
-    // those capsules moves them by BodyRadiusRatio; see there.
-    private static readonly (string Bone, string AxisToward, float Radius)[] TubeRingDefs =
-    {
-        ("j_kosi",   "j_sebo_a", 0.115f),  // hem / hips
-        ("j_sebo_b", "j_sebo_c", 0.105f),  // waist
-        ("j_sebo_c", "j_kubi",   0.110f),  // chest
-    };
-    // Guard rails on that ratio: a rig can be tuned to extremes, and neither a tube collapsed inside
-    // the body nor one blown out into a hoop is worth honouring.
-    private const float MinBodyRadiusRatio = 0.35f;
-    private const float MaxBodyRadiusRatio = 2.5f;
-
-    // === Garment tube model (experimental, slot-3 trousers) ===
-    // A hip ring around the pelvis + two rings per leg. The hip ring drives j_kosi; the leg rings drive
-    // their thigh/shin bones; feet propagate. Legs are joined to the hip by nearest-body distance edges
-    // (the Y junction). Legs are thinner, so they use fewer segments.
-    private const int TubeLegRingSegments = 5;
-    private const float TubePantsHipRadius = 0.115f;
-    // Per leg: (bone driven, bone toward which the ring axis points, radius). Down the leg.
-    private static readonly (string Bone, string AxisToward, float Radius)[] TubePantsLegRingsLeft =
-    {
-        ("j_asi_a_l", "j_asi_b_l", 0.080f),  // upper thigh
-        ("j_asi_b_l", "j_asi_d_l", 0.065f),  // lower thigh / knee
-    };
-    private static readonly (string Bone, string AxisToward, float Radius)[] TubePantsLegRingsRight =
-    {
-        ("j_asi_a_r", "j_asi_b_r", 0.080f),
-        ("j_asi_b_r", "j_asi_d_r", 0.065f),
-    };
-
     private BufferPool? bufferPool;
     private BepuSimulation? simulation;
     private readonly HashSet<(int, int)> connectedPairs = new();
@@ -167,6 +121,10 @@ public unsafe class GearDropController : IDisposable
     // collide with the corpse proxies/ground while its own directly-jointed segments do not explode.
     private readonly HashSet<int> gearRigDynamicBodyHandles = new();
     private readonly HashSet<(int, int)> gearRigConnectedPairs = new();
+    // Local-sim bodies that must not touch the body-collision proxies: single dropped pieces (they fall
+    // straight to the ground by design) and garment rig segments that are still around the body. A
+    // segment leaves this set once it has come off the body and collapsed flat.
+    private readonly HashSet<int> gearNoBodyContactHandles = new();
     private readonly List<NpcCollisionState> pcNpcCollisionStates = new();
     private readonly HashSet<nint> pcNpcCollisionAddresses = new();
     private TypedIndex limbShapeIndex;
@@ -186,6 +144,7 @@ public unsafe class GearDropController : IDisposable
     private readonly System.Diagnostics.Stopwatch frameClock = System.Diagnostics.Stopwatch.StartNew();
     private double physicsAccumulator;
     private float frameDt = 1f / 60f;
+    private float attachmentFrameDt = 1f / 60f;
     private int substepsThisFrame = 1;
     private const float FixedStep = 1f / 60f;
     private const float MinFrameDt = 1f / 240f;
@@ -196,6 +155,14 @@ public unsafe class GearDropController : IDisposable
     public bool EnablePcDismemberNpcCollision { get; set; }
     public Func<IReadOnlyList<nint>>? PcDismemberNpcCollisionProvider { get; set; }
     public RagdollController? PlayerRagdollController { get; set; }
+
+    /// <summary>The death ragdoll driving the character at an address (the player's or an enemy's), or null
+    /// while it has none. A separated part scheduled "on ragdoll activated" waits until this ragdoll's
+    /// physics has started; a part separated at death keeps its piece hidden on the body until then.</summary>
+    public Func<nint, RagdollController?>? RagdollFor { get; set; }
+
+    // A part scheduled for the ragdoll's start is dropped if no ragdoll starts for its body by then.
+    private const float MaxRagdollWaitSeconds = 60f;
 
     /// <summary>Optional sink for the body-side recoil: (sourceAddress, body-side bone, angular
     /// velocity). When the piece is kicked away with the activation impulse, the stump above the cut
@@ -233,7 +200,6 @@ public unsafe class GearDropController : IDisposable
         public int FramesWaited;
         public int SettleFrames;   // let the clone idle into a real pose before freezing
         public bool Armed;         // frozen + body created + driving
-        public float ArmedElapsed; // wall-clock seconds since Armed went true (see CloneAutoExpireSeconds)
         public int LimbIndex = -1;
         public Vector3 LimbRootModelPos;
         public List<(int Idx, Vector3 T, Quaternion R, Vector3 S)>? LimbSnapshot; // frozen limb pose
@@ -251,6 +217,10 @@ public unsafe class GearDropController : IDisposable
         public string? GlamourBase64;
         public int GlamourFramesUntil = -1;
         public int GlamourAttemptsLeft;
+        public bool GlamourApplyAccepted;
+        public bool GlamourSyncFailed;
+        public nint GlamourObservedDrawObject;
+        public int GlamourStableDrawFrames;
         public HandoffSnapshot? Handoff;
         public int ResolveFramesWaited; // frames spent (hidden) waiting for the limb bone to load
         public Vector3 SourceScale = Vector3.One; // source's draw scale, applied so big enemies' pieces match
@@ -263,6 +233,8 @@ public unsafe class GearDropController : IDisposable
         // foot slots additionally isolate one skeleton side. The result is driven as its own body.
         // -1 = limb mode.
         public int GearKeepModelSlot = -1;
+        public GearDropOperation? GearOperation;
+        public string? GearExpectedAppearanceSignature;
         // Paired model slots (Hands/Feet) use one clone per side. Only this opposite arm/leg subtree is
         // hidden; preserving the visible side's full bind pose avoids stretching blended gear vertices.
         public string? GearHiddenOppositeRootBone;
@@ -285,6 +257,7 @@ public unsafe class GearDropController : IDisposable
         public bool GearCollapsedPhysicsApplied;              // Bepu shape replaced to match final visual deflate
         public float GearGroundVisualOffset;                  // smoothed visual-only downward ground settle offset
         public int GearArmedFrames;                          // frames since the rigid body was armed
+        public float GearAutoExpireElapsed;                  // wall-clock seconds since armed (auto-recycle)
         public int GearRestFrames;                           // consecutive near-rest frames
         public int GearDeflateFrames;                        // bounded fake cloth-collapse progress
         public Vector3 GearHandoffPrevAnchorWorld;           // source-body anchor used for short garment drag
@@ -293,8 +266,6 @@ public unsafe class GearDropController : IDisposable
         public Vector3 GearHandoffReleaseVelocity;
         public Vector3 GearHandoffReleaseAngularVelocity;
         public bool GearHandoffHasReleaseVelocity;
-        public int GearVisualBindFramesRemaining;
-        public int GearVisualBindFramesTotal;                 // hold length this drop (config-driven), for progress normalization
         public bool GearVisualBindStarted;
         public Vector3 GearVisualBindLastRootPos;
         public Quaternion GearVisualBindLastRootRot = Quaternion.Identity;
@@ -302,12 +273,9 @@ public unsafe class GearDropController : IDisposable
         public int GearBindElapsedFrames;                     // auto hold: 60fps-equiv frames since bind start
         public int GearBindRestFrames;                        // auto hold: consecutive near-rest frames (anchor settled)
         public float GearBindSlip;                            // auto hold: accumulated garment slide-down (m), monotonic
-        public float GearBindGroundY = float.NegativeInfinity;// auto hold (slide-to-floor): ground under the anchor
-        public Vector3 GearBindHalf;                          // auto hold (slide-to-floor): garment half-extents for the floor test
-        public Vector3 GearBindAnchorWorld;                   // auto hold: current (slipped) anchor world pos, for the floor test
-        public float GearBindGroundSampleX;
-        public float GearBindGroundSampleZ;
-        public bool GearBindGroundHasSample;
+        public bool GearRealAttachmentRequested;
+        public RealAttachmentState? RealAttachment;
+        public bool GearTethered;                             // half off: some rig segments stay on the body
         public float GearGroundSampleX;                       // last horizontal position the ground was sampled at
         public float GearGroundSampleZ;
         public bool GearGroundHasSample;
@@ -362,38 +330,12 @@ public unsafe class GearDropController : IDisposable
         // rig keeps its own copy inside ExternalRigHandle).
         public readonly List<GarmentSwingConstraint> SwingConstraints = new();
         public readonly List<GarmentPoseGuideConstraint> PoseGuideConstraints = new();
-        // Tube model only: rings of bodies that collectively drive one spine bone each. Empty for the
-        // chain rig. When non-empty, IsTube is set and the drive path switches to ring frames.
-        public readonly List<GarmentRing> Rings = new();
-        // Tube model only: coat/robe skirt-top bones each pinned to one hem-ring body, so the hem drapes
-        // per-segment as the ring deforms. Empty when the garment has no skirt bones.
-        public readonly List<TubeSkirtAttach> SkirtAttachments = new();
-        public bool IsTube;
         public bool IsLocal;
-    }
-
-    private struct TubeSkirtAttach
-    {
-        public int SkirtBoneIndex;
-        public int RingBodyIndex;       // index into GarmentRig.Bodies (the hem-ring body it rides)
-        public Vector3 LocalOffset;     // skirtBoneWorldPos - ringBodyPos, in the (stable) ring frame
-        public Quaternion FrameToSkirtRot;
-    }
-
-    // A ring of tube bodies encircling the torso at one spine bone. The ring's bodies drive that bone's
-    // world transform via the ring's centroid + orientation frame (see DriveTubeRings); no ring body maps
-    // to a bone individually (their GearRigBody.BoneIndex is -1).
-    private sealed class GarmentRing
-    {
-        public int[] BodyIndices = Array.Empty<int>();  // indices into GarmentRig.Bodies (== ExternalIndex)
-        public int BoneIndex;
-        public string BoneName = string.Empty;
-        public float Radius;                            // built ring radius; the yardstick for IsGarmentWorn
-        public Quaternion CapturedFrameInv;             // inverse of the birth ring frame
-        public Quaternion CapturedBoneWorldRot;         // bone world rotation at birth
-        public Vector3 CapturedOffsetLocal;             // (boneWorldPos - centroid) at birth, in ring frame
-        public Quaternion SmoothedFrame;                // frame-to-frame smoothed orientation
-        public bool HasSmoothed;
+        // Per body: collapse progress (0 worn volume .. 1 flat panel) and whether the collision box has
+        // already been swapped for the flat one. See GarmentFlatten.
+        public bool TetherLost;        // the body the pinned segments follow is gone; let them fall
+        public float[] Flatten = Array.Empty<float>();
+        public bool[] FlattenShapeApplied = Array.Empty<bool>();
     }
 
     private struct GarmentSwingConstraint
@@ -423,6 +365,9 @@ public unsafe class GearDropController : IDisposable
         public Vector3 BodyToBoneOffsetLocal;
         public float SegmentHalfLength;
         public Vector3 HalfExtents;
+        public float Mass;
+        public bool Pinned;            // half off: this segment is carried by the body instead of falling
+        public Vector3 DepthAxisLocal; // body-local front/back direction: the one a collapsing segment loses
     }
 
     private struct LimbBody
@@ -449,6 +394,7 @@ public unsafe class GearDropController : IDisposable
         public Vector3 PreviousPosition;
         public Quaternion PreviousOrientation;
         public bool HasPreviousPose;
+        public Vector3[]? MeshScratch;
     }
 
     private struct NpcCollisionState
@@ -459,6 +405,7 @@ public unsafe class GearDropController : IDisposable
         public TypedIndex FallbackShape;
         public bool IsFallback;
         public bool UsesRagdollDebug;
+        public int RagdollGeometryGeneration;
         public Vector3 FallbackPrevPos;
         public bool FallbackHasPrev;
     }
@@ -467,7 +414,9 @@ public unsafe class GearDropController : IDisposable
     {
         public nint SourceAddress;
         public string LimbRootBone = "";
-        public float Delay;
+        // Spawn once the body's ragdoll physics has started (RagdollFor), not at once.
+        public bool WaitForRagdoll;
+        public float WaitedSeconds;
         public string? GlamourBase64;
         public HandoffSnapshot? LastSample;
         // Source identity captured at SCHEDULE time (the source is still alive then). Reading it
@@ -484,24 +433,43 @@ public unsafe class GearDropController : IDisposable
         public int SourceSkeletonBoneCount;
         public int SourceSkeletonParentCount;
         public int SourceSkeletonSignature;
+        // What a human source RENDERS (race, body, face, equipment), captured with the identity above.
+        // The game-side setup that CopyFromCharacter copies is the actor's own data, which Glamourer
+        // and similar tools leave untouched. Null when the source does not draw a human model.
+        public RenderedHumanAppearance? SourceRenderedHuman;
         public int GearKeepModelSlot = -1;
+        public string? GearExpectedAppearanceSignature;
         public bool GearHideSkin;
         public string? GearHiddenOppositeRootBone;
+        public bool GearRealAttachmentRequested;
+        public bool GearTethered;
+    }
+
+    private sealed class RenderedHumanAppearance
+    {
+        public CustomizeData Customize;
+        public readonly EquipmentModelId[] Equipment = new EquipmentModelId[10];
     }
 
     private readonly List<Clone> clones = new();
     private readonly List<Pending> pending = new();
     private readonly HashSet<int> allocatedIndices = new();
 
-    /// <summary>Diagnostics only (crash investigation): live clone / pending-spawn / deferred-despawn counts.</summary>
-    public (int Clones, int Pending, int DeferredDespawns) DiagCounts =>
-        (clones.Count, pending.Count, deferredNativeDespawns.Count);
-    // Clones whose native teardown (restore hidden pointers, delete the actor) had to be
-    // postponed because it wasn't safe to touch draw-object memory at despawn time (zone
-    // transition in progress). Retried each frame from OnRenderFrame once safe again — see
-    // DespawnClone. Their allocatedIndices entry is deliberately kept until then so the slot
-    // can't be handed to a new clone while the old one is still actually alive in the object table.
-    private readonly List<Clone> deferredNativeDespawns = new();
+    /// <summary>
+    /// True when this actor address is one of our live helper clones (separated parts, armour and garment
+    /// pieces). Checked against the clone list itself, which every delete path leaves through. Not by index:
+    /// <c>allocatedIndices</c> holds ClientObjectManager slots (200–248), whereas <c>GameObject.ObjectIndex</c>
+    /// of a client actor is that slot + 200 (clone slot 200 is object 400, while a spawned enemy in slot 0 is
+    /// object 200), so an index comparison misses the clones and hits living enemies.
+    /// </summary>
+    public bool IsHelperClone(nint address)
+    {
+        if (address == 0) return false;
+        foreach (var c in clones)
+            if ((nint)c.Chara == address)
+                return true;
+        return false;
+    }
 
     private static readonly string[] BodyGearHandoffBones =
     {
@@ -534,18 +502,59 @@ public unsafe class GearDropController : IDisposable
         "j_asi_b_l", "j_asi_b_r",
     };
 
-    public GearDropController(BoneTransformService boneService, GlamourerIpc glamourerIpc,
-        IObjectTable objectTable, Configuration config, IPluginLog log)
+    public DismembermentController(BoneTransformService boneService, GlamourerIpc glamourerIpc,
+        Action<nint>? playCloneDeathAnimation, IObjectTable objectTable, Configuration config, IPluginLog log)
     {
         this.boneService = boneService;
         this.glamourerIpc = glamourerIpc;
+        this.playCloneDeathAnimation = playCloneDeathAnimation;
         this.objectTable = objectTable;
         this.config = config;
         this.log = log;
         boneService.OnRenderFrame += OnRenderFrame;
+        boneService.OnFinalPoseModifiers += HideSeparatedPartsOnBodies;
     }
 
     public bool HasAny => clones.Count > 0 || pending.Count > 0;
+
+    /// <summary>
+    /// A share of the body's separable bones, whatever its skeleton: <paramref name="percent"/> of the humanoid
+    /// limb list on a humanoid skeleton, of the generic candidates otherwise. <paramref name="reason"/> says why
+    /// nothing was picked (empty when something was).
+    /// </summary>
+    public IReadOnlyList<string> SelectBonesByPercent(nint sourceAddress, float percent, out string reason)
+    {
+        var skelN = boneService.TryGetSkeleton(sourceAddress);
+        if (skelN == null)
+        {
+            reason = "the skeleton could not be read";
+            return Array.Empty<string>();
+        }
+        var skel = skelN.Value;
+        var share = Math.Clamp(percent, 0f, 100f) / 100f;
+
+        var humanoid = IsHumanoidSkeleton(skel);
+        List<string> candidates;
+        if (humanoid)
+        {
+            candidates = new List<string>();
+            foreach (var bone in HumanoidEnemyBones)
+                if (boneService.ResolveBoneIndex(skel, bone) >= 0)
+                    candidates.Add(bone);
+        }
+        else
+        {
+            candidates = BuildGenericEnemyCandidates(skel);
+        }
+
+        var count = Math.Clamp((int)Math.Round(candidates.Count * share, MidpointRounding.AwayFromZero), 0, candidates.Count);
+        var picked = humanoid ? PickRandom(candidates, count) : PickRandomNonOverlapping(skel, candidates, count);
+        reason = picked.Count > 0 ? string.Empty
+            : candidates.Count == 0 ? $"no separable bones ({(humanoid ? "humanoid" : "generic")} skeleton)"
+            : count == 0 ? $"the share {percent:0}% rounds to no bone of {candidates.Count}"
+            : $"none of {candidates.Count} candidates could be picked ({(humanoid ? "humanoid" : "generic")} skeleton)";
+        return picked;
+    }
 
     public IReadOnlyList<string> SelectRandomEnemyBones(nint sourceAddress, int humanoidCount, float genericPercent)
     {
@@ -617,12 +626,13 @@ public unsafe class GearDropController : IDisposable
 
         foreach (var bone in selected)
             if (!HasTrackedBone(sourceAddress, bone))
-                SpawnFor(sourceAddress, bone, 0f, glamourBase64);
+                SpawnFor(sourceAddress, bone, glamourBase64, waitForRagdoll: false);
     }
 
-    /// <summary>Schedule a severed-limb clone for <paramref name="limbRootBone"/> on the given character,
-    /// firing after <paramref name="delay"/> (matches the ragdoll activation delay).</summary>
-    public void SpawnFor(nint sourceAddress, string limbRootBone, float delay, string? glamourBase64)
+    /// <summary>Schedule a separated-part clone for <paramref name="limbRootBone"/> on the given character:
+    /// on the next render frame, or, with <paramref name="waitForRagdoll"/>, the moment the body's ragdoll
+    /// physics starts (<see cref="RagdollFor"/>).</summary>
+    public void SpawnFor(nint sourceAddress, string limbRootBone, string? glamourBase64, bool waitForRagdoll)
     {
         if (sourceAddress == nint.Zero || string.IsNullOrEmpty(limbRootBone)) return;
         if (clones.Exists(c => c.SourceAddress == sourceAddress && c.LimbRootBone == limbRootBone && c.GearKeepModelSlot < 0)) return;
@@ -631,7 +641,7 @@ public unsafe class GearDropController : IDisposable
         {
             SourceAddress = sourceAddress,
             LimbRootBone = limbRootBone,
-            Delay = MathF.Max(0f, delay),
+            WaitForRagdoll = waitForRagdoll,
             GlamourBase64 = glamourBase64,
         };
         CaptureSourceIdentity(p);
@@ -649,7 +659,6 @@ public unsafe class GearDropController : IDisposable
         {
             SourceAddress = sourceAddress,
             LimbRootBone = limbRootBone,
-            Delay = 0f,
             GlamourBase64 = glamourBase64,
         };
         CaptureSourceIdentity(p);
@@ -657,47 +666,167 @@ public unsafe class GearDropController : IDisposable
         TrySpawn(p);
     }
 
+    // Parts separated at death, hidden on their body until its ragdoll's physics starts (from then on the
+    // ragdoll hides them itself: it was given the same bones through SetDismemberedBones).
+    private sealed class BodyHide
+    {
+        public nint Address;
+        public uint EntityId;
+        public string Bone = "";
+        public bool SawRagdoll;
+        public float Age;
+    }
+    private readonly List<BodyHide> bodyHides = new();
+    private readonly System.Diagnostics.Stopwatch bodyHideClock = System.Diagnostics.Stopwatch.StartNew();
+    private const float MaxBodyHideSeconds = 60f;
+
+    /// <summary>
+    /// Separation at death: hide <paramref name="bones"/>' pieces on the body at <paramref name="address"/>
+    /// from now on, while the death animation still drives it. Stops once its ragdoll's physics has started
+    /// (the ragdoll then hides them), if its ragdoll goes away (revived), or after a minute without one.
+    /// </summary>
+    public void HideOnBodyUntilRagdoll(nint address, IEnumerable<string> bones)
+    {
+        if (address == nint.Zero) return;
+        var entityId = ((GameObject*)address)->EntityId;
+        foreach (var bone in bones)
+        {
+            if (string.IsNullOrWhiteSpace(bone) ||
+                bodyHides.Exists(h => h.Address == address && h.Bone == bone)) continue;
+            bodyHides.Add(new BodyHide { Address = address, EntityId = entityId, Bone = bone });
+        }
+    }
+
+    // Runs after the animation and the ragdolls have written the pose (BoneTransformService.OnFinalPoseModifiers).
+    private void HideSeparatedPartsOnBodies()
+    {
+        var dt = (float)bodyHideClock.Elapsed.TotalSeconds;
+        bodyHideClock.Restart();
+        if (bodyHides.Count == 0) return;
+        // Writes bone scales into the bodies; the game frees actors during an area change (Core.AreaChange).
+        if (Core.AreaChange.InProgress) return;
+
+        for (var i = bodyHides.Count - 1; i >= 0; i--)
+        {
+            var hide = bodyHides[i];
+            hide.Age += Math.Clamp(dt, 0f, 0.1f);
+            var obj = (GameObject*)hide.Address;
+            var ragdoll = RagdollFor?.Invoke(hide.Address);
+            if (ragdoll != null) hide.SawRagdoll = true;
+            var done = obj->EntityId != hide.EntityId || obj->DrawObject == null ||
+                       ragdoll is { PhysicsStarted: true } ||
+                       (hide.SawRagdoll && ragdoll == null) ||
+                       hide.Age > MaxBodyHideSeconds;
+            if (done)
+            {
+                bodyHides.RemoveAt(i);
+                continue;
+            }
+            if (boneService.TryGetSkeleton(hide.Address) is { } skel)
+                CollapseBodyPiece(skel, hide.Bone);
+        }
+    }
+
+    // The ragdoll's own hide (collapse the part's bone subtree, and the partial skeletons on it, to ~0
+    // scale at its joint), for a body the ragdoll does not drive yet.
+    private void CollapseBodyPiece(SkeletonAccess skel, string rootBone)
+    {
+        var rootIdx = boneService.ResolveBoneIndex(skel, rootBone);
+        if (rootIdx < 0) return;
+        var pose = skel.Pose;
+        ref var rootM = ref pose->ModelPose.Data[rootIdx];
+        var cx = rootM.Translation.X;
+        var cy = rootM.Translation.Y;
+        var cz = rootM.Translation.Z;
+        var n = Math.Min(skel.BoneCount, skel.ParentCount);
+        for (var i = 0; i < n; i++)
+        {
+            if (!IsDescendantOrSelf(skel, i, rootIdx)) continue;
+            ref var m = ref pose->ModelPose.Data[i];
+            m.Translation.X = cx; m.Translation.Y = cy; m.Translation.Z = cz;
+            m.Scale.X = 0.0001f; m.Scale.Y = 0.0001f; m.Scale.Z = 0.0001f; // NOT 0 — singular matrix => NaN glitch
+        }
+
+        var skeleton = skel.CharBase->Skeleton;
+        if (skeleton == null) return;
+        for (var ps = 1; ps < skeleton->PartialSkeletonCount; ps++)
+        {
+            var ppose = skeleton->PartialSkeletons[ps].GetHavokPose(0);
+            if (ppose == null || ppose->Skeleton == null || ppose->ModelInSync == 0) continue;
+            var count = ppose->ModelPose.Length;
+            if (count < 1 || ppose->Skeleton->Bones.Length < 1) continue;
+            var mainIdx = boneService.ResolveBoneIndex(skel, ppose->Skeleton->Bones[0].Name.String ?? "");
+            if (mainIdx < 0 || !IsDescendantOrSelf(skel, mainIdx, rootIdx)) continue;
+            for (var b = 0; b < count; b++)
+            {
+                ref var m = ref ppose->ModelPose.Data[b];
+                m.Translation.X = cx; m.Translation.Y = cy; m.Translation.Z = cz;
+                m.Scale.X = 0.0001f; m.Scale.Y = 0.0001f; m.Scale.Z = 0.0001f;
+            }
+        }
+    }
+
     /// <summary>Drop a single equipment piece as a falling rigid body. Spawns a clone
     /// of <paramref name="sourceAddress"/> that hides every model except CharacterBase model slot
     /// <paramref name="keepModelSlot"/>, freezes it, and tumbles it from <paramref name="attachBone"/>.
     /// For paired Hands/Feet models, <paramref name="hiddenOppositeRootBone"/> hides the other side so two calls
     /// can create independent left/right clones. The caller unequips the real slot afterward.</summary>
-    public void SpawnGearDrop(nint sourceAddress, string attachBone, int keepModelSlot, string? glamourBase64,
+    internal GearDropOperation? SpawnGearDrop(nint sourceAddress, string attachBone, int keepModelSlot, string? glamourBase64,
         bool hideSkin = false, string? hiddenOppositeRootBone = null)
     {
-        if (sourceAddress == nint.Zero || string.IsNullOrEmpty(attachBone) || keepModelSlot < 0) return;
-        // Ordinary gear dedupes by slot. Paired gear also includes the isolated subtree, allowing one
-        // left and one right clone while still rejecting duplicate requests for either side.
-        if (clones.Exists(c => c.SourceAddress == sourceAddress && c.GearKeepModelSlot == keepModelSlot &&
-                                string.Equals(c.GearHiddenOppositeRootBone, hiddenOppositeRootBone, StringComparison.Ordinal))) return;
-        if (pending.Exists(p => p.SourceAddress == sourceAddress && p.GearKeepModelSlot == keepModelSlot &&
-                                 string.Equals(p.GearHiddenOppositeRootBone, hiddenOppositeRootBone, StringComparison.Ordinal))) return;
+        if (sourceAddress == nint.Zero || string.IsNullOrEmpty(attachBone) || keepModelSlot < 0) return null;
 
         // Only drop if the source actually RENDERS a model in that slot. This is the rendered model, so
         // it covers Glamourer-only glamours too (a glam hat leaves the real equipment id 0 but still
         // draws a model). No model => nothing to drop.
         var srcDraw = ((GameObject*)sourceAddress)->DrawObject;
-        if (srcDraw == null) return;
+        if (srcDraw == null) return null;
         var srcCb = (CharacterBase*)srcDraw;
         if (srcCb->Models == null || keepModelSlot >= srcCb->SlotCount || srcCb->Models[keepModelSlot] == null)
         {
             log.Info($"GearDrop: source 0x{sourceAddress:X} renders no model in slot {keepModelSlot}; skipping");
-            return;
+            return null;
+        }
+
+        // A new explicit detachment replaces the previous piece. Persistent/visual-only clones
+        // must not permanently suppress subsequent requests after the player gets dressed again.
+        for (var i = clones.Count - 1; i >= 0; i--)
+        {
+            var old = clones[i];
+            if (old.SourceAddress != sourceAddress || old.GearKeepModelSlot != keepModelSlot ||
+                !string.Equals(old.GearHiddenOppositeRootBone, hiddenOppositeRootBone, StringComparison.Ordinal)) continue;
+            DespawnClone(old);
+            clones.RemoveAt(i);
         }
 
         var p = new Pending
         {
             SourceAddress = sourceAddress,
             LimbRootBone = attachBone,
-            Delay = 0f,
             GlamourBase64 = glamourBase64,
             GearKeepModelSlot = keepModelSlot,
+            // Preset 5 is "half off, hanging on the body": the limp rig with some segments left on the body
+            // (GarmentTether). The earlier whole-garment slide (RealAttachment) is kept but not selected
+            // while the tethered version is being evaluated in game.
+            GearRealAttachmentRequested = !StayOnBodyUsesTether && keepModelSlot is 1 or 3 &&
+                config.KoStripPhysicsDropClothing && config.KoStripClothHoldPreset == ClothHoldPresetVisualEnhanced,
+            GearTethered = StayOnBodyUsesTether && keepModelSlot is 1 or 3 && hiddenOppositeRootBone == null &&
+                config.KoStripPhysicsDropClothing && config.KoStripClothHoldPreset == ClothHoldPresetVisualEnhanced,
+            // CharacterSetup.CopyFromCharacter copies the actor's game-side setup, not necessarily
+            // the model currently rendered by Glamourer. Remember the live rendered garment so the
+            // clone cannot arm against that bootstrap appearance while a race/customize redraw is
+            // still pending.
+            GearExpectedAppearanceSignature = GetModelAppearanceSignature(srcCb->Models[keepModelSlot]),
             GearHideSkin = hideSkin,
             GearHiddenOppositeRootBone = hiddenOppositeRootBone,
         };
         CaptureSourceIdentity(p);
         TryRefreshHandoff(p, 1f / 60f);
+        var sequence = nextCloneSeq;
         TrySpawn(p);
+        var created = clones.Find(c => c.CreatedSeq == sequence);
+        if (created == null) return null;
+        return created.GearOperation = new GearDropOperation();
     }
 
     // Snapshot the source's BNpc identity + ModelCharaId while it is still alive (at schedule
@@ -717,10 +846,23 @@ public unsafe class GearDropController : IDisposable
             var s = srcDraw->Scale;
             if (s.X > 0f && s.Y > 0f && s.Z > 0f)
                 p.SourceScale = s;
+            p.SourceRenderedHuman = CaptureRenderedHuman((CharacterBase*)srcDraw);
         }
         if (boneService.TryGetSkeleton(p.SourceAddress) is { } skel)
             CaptureSourceSkeletonFingerprint(p, skel);
         p.IdentityCaptured = true;
+    }
+
+    private static RenderedHumanAppearance? CaptureRenderedHuman(CharacterBase* draw)
+    {
+        if (draw->GetModelType() != CharacterBase.ModelType.Human)
+            return null;
+        var human = (Human*)draw;
+        var appearance = new RenderedHumanAppearance { Customize = human->Customize };
+        var equipment = human->EquipmentModels;
+        for (var i = 0; i < appearance.Equipment.Length && i < equipment.Length; i++)
+            appearance.Equipment[i] = equipment[i];
+        return appearance;
     }
 
     private static void CaptureSourceSkeletonFingerprint(Pending p, SkeletonAccess skel)
@@ -784,7 +926,15 @@ public unsafe class GearDropController : IDisposable
 
     public void RemoveAll()
     {
+        ProcessDeferredNativeDespawns();
+        if (deferredNativeDespawns.Count > 0 && objectTable.LocalPlayer == null && !Core.AreaChange.InProgress)
+        {
+            // Logged out / closing with teardowns still waiting: the game frees those actors itself.
+            foreach (var c in deferredNativeDespawns) allocatedIndices.Remove(c.ObjectIndex);
+            deferredNativeDespawns.Clear();
+        }
         pending.Clear();
+        bodyHides.Clear();
         if (clones.Count == 0)
         {
             ClearPcNpcCollisionStatics();
@@ -795,33 +945,6 @@ public unsafe class GearDropController : IDisposable
         ClearPcNpcCollisionStatics();
     }
 
-    public readonly struct DebugGarmentBox
-    {
-        public readonly Vector3 Position;
-        public readonly Quaternion Orientation;
-        public readonly Vector3 HalfExtents;
-        public DebugGarmentBox(Vector3 position, Quaternion orientation, Vector3 halfExtents)
-        {
-            Position = position;
-            Orientation = orientation;
-            HalfExtents = halfExtents;
-        }
-    }
-
-    /// <summary>Collect the live world boxes of every active garment-tube ring body, for the debug overlay.</summary>
-    public void CollectDebugGarmentTubeBoxes(List<DebugGarmentBox> buffer)
-    {
-        buffer.Clear();
-        foreach (var c in clones)
-        {
-            if (c.GearGarmentRig is not { IsTube: true } rig)
-                continue;
-            foreach (var rb in rig.Bodies)
-                if (TryGetGarmentRigBodyPose(c, rb, out var pos, out var rot, out _, out _))
-                    buffer.Add(new DebugGarmentBox(pos, Quaternion.Normalize(rot), rb.HalfExtents));
-        }
-    }
-
     private void OnRenderFrame()
     {
         try
@@ -830,31 +953,40 @@ public unsafe class GearDropController : IDisposable
             var elapsed = (float)frameClock.Elapsed.TotalSeconds;
             frameClock.Restart();
             frameDt = Math.Clamp(elapsed, MinFrameDt, MaxFrameDt);
+            attachmentFrameDt = Math.Clamp(elapsed, 0f, 0.1f);
 
             TickCloneSlotCooldowns();
             ProcessDeferredNativeDespawns();
 
-            // Everything below reads/writes clone and source-character native memory (skeletons,
-            // model poses, draw objects) every frame. During a zone transition (BetweenAreas) the
-            // game can be tearing that memory down out from under us at any point before
-            // TerritoryChanged fires and our own cleanup runs — so pause the whole clone
-            // pipeline (spawns, physics stepping, per-clone update) rather than touch it. Nothing
-            // here is time-critical to run exactly on schedule: pending delays, the physics
-            // accumulator, and clone state are all just left as-is and pick back up once safe.
-            if (!WorldSafeForNativeTouch()) return;
+            // Everything below reads and writes the clones' and their sources' native memory (skeletons, model poses,
+            // draw objects) and spawns new actors. During an area change the game tears that memory down before
+            // TerritoryChanged fires and our cleanup runs, so the whole pipeline waits (pending delays, the physics
+            // accumulator and the clones stay as they are) until the world is safe again (RagdollSystem c9e0037).
+            if (!Core.AreaChange.WorldSafeForNativeWrites)
+            {
+                if ((clones.Count > 0 || pending.Count > 0) && Core.AreaChange.InProgress)
+                    Core.AreaChange.NoteSkipped("separated parts and armour pieces paused");
+                return;
+            }
 
-            // Tick pending spawns (delay countdown).
+            // Pending spawns: at once, or (timing "On ragdoll activated") the instant physics takes the
+            // body over, whatever start moment the ragdoll uses.
             for (int i = pending.Count - 1; i >= 0; i--)
             {
                 var p = pending[i];
                 var dt = frameDt;
                 TryRefreshHandoff(p, dt);
-                p.Delay -= dt;
-                if (p.Delay <= 0f)
+                if (p.WaitForRagdoll && RagdollFor?.Invoke(p.SourceAddress) is not { PhysicsStarted: true })
                 {
+                    p.WaitedSeconds += dt;
+                    if (p.WaitedSeconds <= MaxRagdollWaitSeconds)
+                        continue;
                     pending.RemoveAt(i);
-                    TrySpawn(p);
+                    log.Info($"Dismember: no ragdoll started for 0x{p.SourceAddress:X} within {MaxRagdollWaitSeconds:F0} s; part '{p.LimbRootBone}' dropped");
+                    continue;
                 }
+                pending.RemoveAt(i);
+                TrySpawn(p);
             }
 
             if (clones.Count == 0) return;
@@ -870,7 +1002,11 @@ public unsafe class GearDropController : IDisposable
             substepsThisFrame = 0;
             while (physicsAccumulator >= FixedStep && substepsThisFrame < MaxSubstepsPerFrame)
             {
-                if (simulation != null) simulation.Timestep(FixedStep);
+                if (simulation != null)
+                {
+                    (contactSettingsSource ??= new Hosting.ConfigRagdollSettings(config)).Refresh(contactSettings);
+                    simulation.Timestep(FixedStep);
+                }
                 physicsAccumulator -= FixedStep;
                 substepsThisFrame++;
             }
@@ -880,6 +1016,12 @@ public unsafe class GearDropController : IDisposable
             for (int i = clones.Count - 1; i >= 0; i--)
             {
                 var c = clones[i];
+                if (c.GearOperation?.IsCancelled == true)
+                {
+                    DespawnClone(c);
+                    clones.RemoveAt(i);
+                    continue;
+                }
                 if (!c.DrawEnabled) continue;
                 try
                 {
@@ -900,7 +1042,7 @@ public unsafe class GearDropController : IDisposable
         }
         catch (Exception ex)
         {
-            log.Error(ex, "GearDropController: error in render frame");
+            log.Error(ex, "DismembermentController: error in render frame");
         }
     }
 
@@ -941,7 +1083,12 @@ public unsafe class GearDropController : IDisposable
         // Appearance must be decided from actor/model identity, not just skeleton
         // topology. Some monster models use human-like skeletons; routing those
         // through the humanoid copy path bootstraps them as player-shaped clones.
-        var useMonsterAppearance = !isPlayerControlledSource &&
+        // A part of a human (the player's, an ally's or an enemy's; a separated part or a piece of
+        // armour) is cloned from what that human rendered when it was scheduled: the BNpc row would
+        // rebuild its Excel outfit and CopyFromCharacter its game-side look, neither necessarily the
+        // one it shows (Glamourer changes only what is rendered, race included).
+        var renderedHuman = p.SourceRenderedHuman;
+        var useMonsterAppearance = !isPlayerControlledSource && renderedHuman == null &&
             (ids.BNpcBaseId > 0 || sourceModelCharaId > 0);
 
         var clientObjMgr = ClientObjectManager.Instance();
@@ -967,8 +1114,9 @@ public unsafe class GearDropController : IDisposable
         WriteCloneName((GameObject*)obj, index);
 
         SetupCloneAppearance(character, src, (GameObject*)obj, sourceIsHumanoid,
-            useMonsterAppearance, ids, sourceModelCharaId);
+            useMonsterAppearance, ids, sourceModelCharaId, renderedHuman);
         character->SetMode(CharacterModes.Normal, 0);
+        if (p.GearKeepModelSlot >= 0) character->Timeline.OverallSpeed = 1f;
 
         IGameObject? gameObjectRef = null;
         try { gameObjectRef = objectTable.CreateObjectReference((nint)obj); }
@@ -997,6 +1145,9 @@ public unsafe class GearDropController : IDisposable
             ExpectedSkeletonParentCount = p.SourceSkeletonParentCount,
             ExpectedSkeletonSignature = p.SourceSkeletonSignature,
             GearKeepModelSlot = p.GearKeepModelSlot,
+            GearRealAttachmentRequested = p.GearRealAttachmentRequested,
+            GearTethered = p.GearTethered,
+            GearExpectedAppearanceSignature = p.GearExpectedAppearanceSignature,
             GearHideSkin = p.GearHideSkin,
             GearHiddenOppositeRootBone = p.GearHiddenOppositeRootBone,
         });
@@ -1156,7 +1307,7 @@ public unsafe class GearDropController : IDisposable
 
     private void SetupCloneAppearance(Character* target, Character* source, GameObject* obj,
         bool sourceIsHumanoid, bool useMonsterAppearance,
-        (uint BNpcBaseId, uint BNpcNameId) ids, int sourceModelCharaId)
+        (uint BNpcBaseId, uint BNpcNameId) ids, int sourceModelCharaId, RenderedHumanAppearance? renderedHuman)
     {
         if (useMonsterAppearance || !sourceIsHumanoid)
         {
@@ -1185,6 +1336,16 @@ public unsafe class GearDropController : IDisposable
                 ? CharacterSetupContainer.CopyFlags.None
                 : CharacterSetupContainer.CopyFlags.ClassJob | CharacterSetupContainer.CopyFlags.WeaponHiding;
             target->CharacterSetup.CopyFromCharacter(source, flags);
+            if (renderedHuman != null)
+            {
+                // Seed the second setup with the RENDERED human, not the game's unglamoured race
+                // and equipment. Otherwise the clone is built with the actor's real look, and only
+                // an asynchronous race redraw after Glamourer's ApplyState could change it; IPC
+                // acceptance alone cannot guarantee that redraw lands before the part is armed.
+                target->DrawData.CustomizeData = renderedHuman.Customize;
+                renderedHuman.Equipment.CopyTo(target->DrawData.EquipmentModelIds);
+                target->ModelContainer.ModelCharaId = 0;
+            }
             target->CharacterSetup.CopyFromCharacter(target, CharacterSetupContainer.CopyFlags.None);
             obj->ObjectKind = ObjectKind.Pc;
             obj->SubKind = 0;
@@ -1324,11 +1485,7 @@ public unsafe class GearDropController : IDisposable
         if (IsHeadLimb(c.LimbRootBone) && c.GearKeepModelSlot < 0)
         {
             c.KeepTimelineRunning = true;
-            // Standalone build has no AnimationController/EmoteTimelinePlayer battle-dead
-            // timeline resolution; the dropped clone only needs to stop animating and read as
-            // inert, so drive it into the game's own Dead mode directly.
-            ((Character*)c.Chara)->Timeline.OverallSpeed = 1.0f;
-            ((Character*)c.Chara)->SetMode(CharacterModes.Dead, 0);
+            playCloneDeathAnimation?.Invoke((nint)c.Chara);
         }
         log.Info($"Dismember: clone idx={c.ObjectIndex} drawn (settling)");
     }
@@ -1550,27 +1707,11 @@ public unsafe class GearDropController : IDisposable
             return false;
         }
 
-        if (UseGarmentTube(c))
-        {
-            if (!TryBuildGarmentTubeSpecs(skel, c, spec, skelPos, skelRot, out var tubeRig, out var tubeBodies, out var tubeJoints))
-                return false;
-
-            // Tube wraps the corpse (collideWithRagdoll: true) and its own panels never self-collide.
-            if (!ragdoll.TryCreateExternalRig(tubeBodies, tubeJoints, out var tubeHandle,
-                    collideWithRagdoll: true, selfCollide: false))
-                return false;
-
-            c.GearRagdollRig = tubeHandle;
-            c.GearGarmentRig = tubeRig;
-            log.Info($"GearDrop: clone idx={c.ObjectIndex} created garment TUBE rig bodies={tubeBodies.Count} rings={tubeRig.Rings.Count}");
-            return true;
-        }
-
         if (!TryBuildGarmentRigSpecs(skel, c, spec, skelPos, skelRot, out var rig, out var bodySpecs, out var joints))
             return false;
 
         if (!ragdoll.TryCreateExternalRig(bodySpecs, joints, out var handle,
-                collideWithRagdoll: c.GearKeepModelSlot != 1))
+                collideWithRagdoll: c.GearKeepModelSlot != 1 && !c.GearTethered))
             return false;
 
         c.GearRagdollRig = handle;
@@ -1578,9 +1719,6 @@ public unsafe class GearDropController : IDisposable
         log.Info($"GearDrop: clone idx={c.ObjectIndex} created garment rig slot={c.GearKeepModelSlot} bodies={bodySpecs.Count}");
         return true;
     }
-
-    private bool UseGarmentTube(Clone c)
-        => config.KoStripGarmentTubeModel && (c.GearKeepModelSlot is 1 or 3) && UseAdvancedGarmentPhysics(c);
 
     /// <summary>Build the sim-agnostic body/joint specs for an equipment rig. Body, legs, and each isolated
     /// glove/boot all use articulated bone chains. Shared by the host and local simulations.</summary>
@@ -1706,7 +1844,139 @@ public unsafe class GearDropController : IDisposable
                 BodyGarmentInitialSwingFactor, BodyGarmentPoseGuideArmForce);
         }
 
+        if (c.GearTethered)
+            ApplyGarmentTether(skel, c, rig, bodySpecs, joints, skelPos, skelRot);
+
+        // Cloth has no joint stiffness to speak of. The stiff rig default resists several times the torque
+        // a garment segment's own weight produces, which made the whole chain land as one rigid board.
+        // Scale it to a fraction of that weight instead, so segments fold and flop under gravity.
+        for (var i = 0; i < joints.Count; i++)
+        {
+            var joint = joints[i];
+            if (joint.Kind != RagdollController.ExternalRigJointKind.BallSocketSwing ||
+                joint.ChildIndex < 0 || joint.ChildIndex >= bodySpecs.Count)
+                continue;
+            var lever = MathF.Max(0.04f, rig.Bodies[joint.ChildIndex].SegmentHalfLength);
+            joints[i] = joint with
+            {
+                JointFriction = MathF.Max(0.004f, GarmentJointFrictionFraction * bodySpecs[joint.ChildIndex].Mass * 9.81f * lever),
+            };
+        }
+
         return bodySpecs.Count >= 3 && joints.Count > 0;
+    }
+
+    // Half off: keep the pinned segments on the body, give every other segment the pull that folds it
+    // down over them, and open the joints fully with no worn-shape hold. Falls back to a plain drop when
+    // the rig has nothing to pin.
+    private void ApplyGarmentTether(SkeletonAccess skel, Clone c, GarmentRig rig,
+        List<RagdollController.ExternalRigBodySpec> bodySpecs,
+        List<RagdollController.ExternalRigJointSpec> joints, Vector3 skelPos, Quaternion skelRot)
+    {
+        var pinCenter = Vector3.Zero;
+        var pinned = 0;
+        for (var i = 0; i < rig.Bodies.Count; i++)
+        {
+            var rb = rig.Bodies[i];
+            if (!GarmentTether.IsPinned(FfxivHumanoidProfile.Profile, c.GearKeepModelSlot, rb.BoneName,
+                    c.GearKeepModelSlot == 1 ? config.KoStripTopHolds : config.KoStripLowerHolds)) continue;
+            rb.Pinned = true;
+            rig.Bodies[i] = rb;
+            pinCenter += bodySpecs[i].Position;
+            pinned++;
+        }
+
+        if (pinned == 0)
+        {
+            c.GearTethered = false;
+            return;
+        }
+
+        pinCenter /= pinned;
+        var pullStrength = GarmentTether.PullScale(config.KoStripHangPull);
+        var towardFeet = ResolveGarmentSlipDirection(skel, skelPos, skelRot, c.GearKeepModelSlot);
+        var lift = GarmentTether.LiftDirection(towardFeet, ResolveGarmentLateral(skel, c, skelPos, skelRot),
+            Vector3.Transform(Vector3.UnitZ, skelRot));
+        for (var i = 0; i < rig.Bodies.Count; i++)
+        {
+            if (rig.Bodies[i].Pinned) continue;
+            var spec = bodySpecs[i];
+            bodySpecs[i] = new RagdollController.ExternalRigBodySpec(spec.Name, spec.Parts, spec.Mass,
+                spec.Position, spec.Orientation,
+                spec.LinearVelocity + GarmentTether.PullVelocity(towardFeet, lift,
+                    Vector3.Distance(spec.Position, pinCenter), pullStrength),
+                spec.AngularVelocity);
+        }
+
+        for (var i = 0; i < joints.Count; i++)
+        {
+            var joint = joints[i];
+            if (joint.Kind != RagdollController.ExternalRigJointKind.BallSocketSwing) continue;
+            joints[i] = new RagdollController.ExternalRigJointSpec(joint.ParentIndex, joint.ChildIndex, joint.AnchorWorld,
+                MathF.Max(joint.SwingLimit, GarmentTether.FoldSwingLimit), initialSwingFactor: 1f);
+        }
+    }
+
+    // Carry the pinned segments to the live body bones they sit on.
+    private void DriveGarmentTetherPins(Clone c, GarmentRig rig)
+    {
+        if (!c.GearTethered || rig.TetherLost)
+            return;
+
+        var sourceN = objectTable.LocalPlayer is { } player && player.Address == c.SourceAddress
+            ? boneService.TryGetSkeleton(c.SourceAddress)
+            : null;
+        if (sourceN == null || !TryGetSkeletonWorldTransform(sourceN.Value, out var sourcePos, out var sourceRot))
+        {
+            rig.TetherLost = true;
+            return;
+        }
+
+        var source = sourceN.Value;
+        foreach (var rb in rig.Bodies)
+        {
+            if (!rb.Pinned || rb.BoneIndex < 0 || rb.BoneIndex >= source.BoneCount) continue;
+            if (!TryGetGarmentRigBodyPose(c, rb, out var currentPos, out var currentRot, out _, out _)) continue;
+
+            ref var bone = ref source.Pose->ModelPose.Data[rb.BoneIndex];
+            var boneWorldPos = ModelToWorld(new Vector3(bone.Translation.X, bone.Translation.Y, bone.Translation.Z), sourcePos, sourceRot);
+            var boneWorldRot = Quaternion.Normalize(sourceRot * new Quaternion(bone.Rotation.X, bone.Rotation.Y, bone.Rotation.Z, bone.Rotation.W));
+            var (position, rotation) = GarmentTether.PinnedBodyPose(boneWorldPos, boneWorldRot, rb.BodyToBoneRotation, rb.BodyToBoneOffsetLocal);
+            if (!float.IsFinite(position.LengthSquared()) || !float.IsFinite(rotation.LengthSquared())) continue;
+
+            var linear = GarmentTether.FollowVelocity(currentPos, position, frameDt);
+            var angular = GarmentTether.FollowAngularVelocity(Quaternion.Normalize(currentRot), rotation, frameDt);
+            if (c.GearRagdollRig != null)
+            {
+                PlayerRagdollController?.TrySetExternalRigBodyPose(c.GearRagdollRig, rb.ExternalIndex, position, rotation, linear, angular);
+            }
+            else if (rb.LocalBody.HasValue && simulation != null)
+            {
+                try
+                {
+                    var body = simulation.Bodies.GetBodyReference(rb.LocalBody.Value);
+                    body.Pose.Position = position;
+                    body.Pose.Orientation = rotation;
+                    body.Velocity.Linear = linear;
+                    body.Velocity.Angular = angular;
+                    body.Awake = true;
+                }
+                catch { }
+            }
+        }
+    }
+
+    // Joint friction of a garment segment, as a fraction of the torque its own weight exerts on the joint.
+    private const float GarmentJointFrictionFraction = 0.3f;
+
+    // How much of the garment has come off the body (0 all worn .. 1 all collapsed). Limp segments drop
+    // their worn-shape hold right away instead of waiting out the handoff timers.
+    private static float GarmentLimpness(GarmentRig rig)
+    {
+        if (rig.Flatten.Length == 0) return 0f;
+        var sum = 0f;
+        foreach (var value in rig.Flatten) sum += value;
+        return Math.Clamp(sum / rig.Flatten.Length, 0f, 1f);
     }
 
     /// <summary>Copy the relevant side of the existing body/legs garment chains. A glove is the arm chain
@@ -1812,634 +2082,7 @@ public unsafe class GearDropController : IDisposable
         };
     }
 
-    /// <summary>Build the ring-tube spec for the slot-1 upper garment: 3 rings of boxes wrapping the corpse
-    /// spine capsules, connected by distance-limit edges (inextensible, compressible). The rings drive the
-    /// spine bones; the arms/skirt follow via parent propagation. Host ragdoll only.</summary>
-    private bool TryBuildGarmentTubeSpecs(SkeletonAccess skel, Clone c, GearShapeSpec spec,
-        Vector3 skelPos, Quaternion skelRot,
-        out GarmentRig rig,
-        out List<RagdollController.ExternalRigBodySpec> bodySpecs,
-        out List<RagdollController.ExternalRigJointSpec> joints)
-    {
-        rig = new GarmentRig { IsTube = true };
-        bodySpecs = new List<RagdollController.ExternalRigBodySpec>();
-        joints = new List<RagdollController.ExternalRigJointSpec>();
-
-        var seed = ResolveGearBodySeedVelocity(c);
-        var baseLinear = seed?.Linear ?? Vector3.Zero;
-        var baseAngular = seed?.Angular ?? Vector3.Zero;
-        var scale = c.SourceScale.X > 0f ? c.SourceScale.X : 1f;
-        var totalMass = MathF.Max(0.1f, spec.Mass);
-
-        return c.GearKeepModelSlot == 3
-            ? BuildPantsTube(skel, rig, bodySpecs, joints, skelPos, skelRot, totalMass, scale, baseLinear, baseAngular)
-            : BuildTorsoTube(skel, c, rig, bodySpecs, joints, skelPos, skelRot, totalMass, scale, baseLinear, baseAngular);
-    }
-
-    private bool BuildTorsoTube(SkeletonAccess skel, Clone c, GarmentRig rig,
-        List<RagdollController.ExternalRigBodySpec> bodySpecs, List<RagdollController.ExternalRigJointSpec> joints,
-        Vector3 skelPos, Quaternion skelRot, float totalMass, float scale, Vector3 baseLinear, Vector3 baseAngular)
-    {
-        var ringBodyMass = totalMass * 0.9f / (TubeRingDefs.Length * TubeRingSegments);
-        var rings = new List<GarmentRing>();
-        foreach (var def in TubeRingDefs)
-        {
-            var ring = AddTubeRing(skel, rig, bodySpecs, joints, skelPos, skelRot,
-                def.Bone, def.AxisToward, def.Radius, TubeRingSegments, TubeRingAxialHalf,
-                ringBodyMass, baseLinear, baseAngular, scale);
-            if (ring != null) rings.Add(ring);
-        }
-
-        // Stack the spine rings into a tube (vertical + diagonal edges between adjacent rings).
-        for (var k = 0; k + 1 < rings.Count; k++)
-            AddTubeRingToRingEdges(rig, joints, bodySpecs, rings[k], rings[k + 1]);
-
-        // Chains and pins are alternatives, not layers: a pinned skirt-top bone is written straight from
-        // its ring body every frame, which would simply overwrite whatever the chain solved for it.
-        if (rig.Rings.Count > 0)
-        {
-            if (config.KoStripGarmentSkirtPhysics)
-                BuildTubeSkirtChains(skel, c, rig, bodySpecs, joints, skelPos, skelRot, scale, baseLinear, baseAngular);
-            else
-                BuildTubeSkirtAttachments(skel, rig, bodySpecs, skelPos, skelRot);
-        }
-
-        return rig.Rings.Count >= 2 && bodySpecs.Count >= TubeRingSegments * 2;
-    }
-
-    private bool BuildPantsTube(SkeletonAccess skel, GarmentRig rig,
-        List<RagdollController.ExternalRigBodySpec> bodySpecs, List<RagdollController.ExternalRigJointSpec> joints,
-        Vector3 skelPos, Quaternion skelRot, float totalMass, float scale, Vector3 baseLinear, Vector3 baseAngular)
-    {
-        // Mass split: hip ring ~30%, each leg ~35% over its two rings.
-        var hipMass = totalMass * 0.30f / TubeRingSegments;
-        var legMass = totalMass * 0.35f / (TubePantsLegRingsLeft.Length * TubeLegRingSegments);
-
-        var hip = AddTubeRing(skel, rig, bodySpecs, joints, skelPos, skelRot,
-            "j_kosi", "j_sebo_a", TubePantsHipRadius, TubeRingSegments, TubeRingAxialHalf,
-            hipMass, baseLinear, baseAngular, scale);
-
-        BuildPantsLeg(skel, rig, bodySpecs, joints, skelPos, skelRot, TubePantsLegRingsLeft,
-            hip, legMass, scale, baseLinear, baseAngular);
-        BuildPantsLeg(skel, rig, bodySpecs, joints, skelPos, skelRot, TubePantsLegRingsRight,
-            hip, legMass, scale, baseLinear, baseAngular);
-
-        // Pants have no skirt bones; skip skirt attachment (would grab a coat's skirt by mistake).
-        return rig.Rings.Count >= 3 && bodySpecs.Count >= TubeRingSegments + TubeLegRingSegments * 2;
-    }
-
-    private void BuildPantsLeg(SkeletonAccess skel, GarmentRig rig,
-        List<RagdollController.ExternalRigBodySpec> bodySpecs, List<RagdollController.ExternalRigJointSpec> joints,
-        Vector3 skelPos, Quaternion skelRot,
-        (string Bone, string AxisToward, float Radius)[] legDefs, GarmentRing? hip,
-        float legMass, float scale, Vector3 baseLinear, Vector3 baseAngular)
-    {
-        var legRings = new List<GarmentRing>();
-        foreach (var def in legDefs)
-        {
-            var ring = AddTubeRing(skel, rig, bodySpecs, joints, skelPos, skelRot,
-                def.Bone, def.AxisToward, def.Radius, TubeLegRingSegments, TubeRingAxialHalf,
-                legMass, baseLinear, baseAngular, scale);
-            if (ring != null) legRings.Add(ring);
-        }
-
-        for (var k = 0; k + 1 < legRings.Count; k++)
-            AddTubeRingToRingEdges(rig, joints, bodySpecs, legRings[k], legRings[k + 1]);
-
-        // Y junction: tie the leg's top ring to the hip ring by nearest-body distance edges.
-        if (hip != null && legRings.Count > 0)
-            AddTubeJunctionEdges(joints, bodySpecs, hip, legRings[0]);
-    }
-
-    /// <summary>Build one ring of <paramref name="segments"/> boxes around <paramref name="boneName"/>,
-    /// add its circumferential distance-limit edges, capture its birth frame, and register it to drive the
-    /// bone. Returns null (nothing added) if the bone doesn't resolve.</summary>
-    // === Is the garment still being worn? (see ShouldCarryExternalRig) ===
-    // A ring still has its bone inside it while the bone's body centre is within this much of the
-    // ring's centroid, as a multiple of the ring radius. A ring that has slid off the body encircles
-    // nothing, and its distance to the bone it used to sit on runs well past this — which is what
-    // separates a garment still worn from one the corpse merely happens to be lying on. Distance to
-    // the corpse cannot tell those two apart; being wrapped AROUND it can.
-    private const float WornRingFactor = 1.5f;
-    // Chain rig: a piece is still on its bone while it is within this far of that bone's capsule.
-    private const float WornChainMargin = 0.12f;
-    // How much of a garment must still be on the body for the whole thing to come along. Half, so a
-    // coat hanging off one shoulder with its hem on the floor still counts as worn.
-    private const float WornFraction = 0.5f;
-
-    /// <summary>
-    /// Should this garment rig ride along when the corpse is picked up? Handed to the ragdoll, which
-    /// calls it while projecting the body onto a grab or a hold.
-    ///
-    /// Nothing ties a garment to the body but contact, so a projection that teleports the corpse into
-    /// a fist leaves the clothes standing on the ground. Carrying them fixes that — but only the ones
-    /// still ON the body. See <see cref="IsGarmentWorn"/> for how that is decided.
-    /// </summary>
-    public bool ShouldCarryExternalRig(RagdollController.ExternalRigHandle rig)
-    {
-        if (!config.KoStripGarmentFollowsBody) return false;
-
-        foreach (var clone in clones)
-        {
-            if (!ReferenceEquals(clone.GearRagdollRig, rig)) continue;
-            return IsGarmentWorn(clone);
-        }
-        return false; // not a piece of ours
-    }
-
-    /// <summary>
-    /// Is this garment still on the body, rather than lying on the floor next to it?
-    ///
-    /// Geometry, not proximity: a fallen coat is often DIRECTLY under the corpse, so distance says
-    /// nothing. What says everything is whether the garment still encloses the bones it was built
-    /// around — a worn tube has the spine running through its rings; a shed one is a flat loop with
-    /// nothing inside it.
-    /// </summary>
-    private bool IsGarmentWorn(Clone c)
-    {
-        var on = 0;
-        var total = 0;
-
-        var rig = c.GearGarmentRig;
-        var ragdoll = PlayerRagdollController;
-        if (rig == null || ragdoll == null || c.GearRagdollRig == null) return false;
-
-        if (rig.IsTube)
-        {
-            foreach (var ring in rig.Rings)
-            {
-                if (ring.BodyIndices.Length == 0) continue;
-                if (!ragdoll.TryGetBoneCapsule(ring.BoneName, out var capsule)) continue;
-                total++;
-
-                var centroid = Vector3.Zero;
-                var counted = 0;
-                foreach (var bodyListIndex in ring.BodyIndices)
-                {
-                    // BodyIndices index the garment's OWN body list; the pose lives behind that body's
-                    // ExternalIndex. Same hop DriveTubeRings makes.
-                    if (bodyListIndex < 0 || bodyListIndex >= rig.Bodies.Count) continue;
-                    if (!TryGetGarmentRigBodyPose(c, rig.Bodies[bodyListIndex],
-                            out var position, out _, out _, out _))
-                        continue;
-                    centroid += position;
-                    counted++;
-                }
-                if (counted == 0) continue;
-                centroid /= counted;
-
-                // Distance to the capsule's AXIS, not its centre: the centre sits half a bone-length
-                // along the segment from the bone origin the ring was built on, so a perfectly worn
-                // thigh ring would otherwise start out most of the way to its own threshold.
-                if (DistanceToCapsuleAxis(capsule, centroid) <= ring.Radius * WornRingFactor)
-                    on++;
-            }
-        }
-        else
-        {
-            foreach (var body in rig.Bodies)
-            {
-                if (string.IsNullOrEmpty(body.BoneName)) continue;
-                if (!ragdoll.TryGetBoneCapsule(body.BoneName, out var capsule)) continue;
-                if (!TryGetGarmentRigBodyPose(c, body, out var position, out _, out _, out _)) continue;
-                total++;
-
-                // How far clear of the skin it is, so cloth thickness is all that has to be tolerated.
-                var surfaceGap = MathF.Max(0f, DistanceToCapsuleAxis(capsule, position) - capsule.Radius);
-                if (surfaceGap <= WornChainMargin) on++;
-            }
-        }
-
-        return total > 0 && on >= total * WornFraction;
-    }
-
-    /// <summary>Shortest distance from a point to the capsule's axis segment — i.e. how far off the
-    /// bone it is, with the bone's own length taken out of the answer.</summary>
-    private static float DistanceToCapsuleAxis(in RagdollController.BoneCapsule capsule, Vector3 point)
-    {
-        var axis = Vector3.Transform(Vector3.UnitY, capsule.Orientation);
-        var a = capsule.Center - axis * capsule.HalfLength;
-        var b = capsule.Center + axis * capsule.HalfLength;
-
-        var ab = b - a;
-        var lengthSq = ab.LengthSquared();
-        if (lengthSq < 1e-8f) return Vector3.Distance(point, capsule.Center);
-
-        var t = Math.Clamp(Vector3.Dot(point - a, ab) / lengthSq, 0f, 1f);
-        return Vector3.Distance(point, a + ab * t);
-    }
-
-    /// <summary>
-    /// How far this bone's body has moved from the stock rig, as a ratio of capsule radii.
-    ///
-    /// The tube collides with the corpse's capsules — that contact is the ONLY thing holding the
-    /// garment up. So a ring sized for the stock body on a rig whose torso profile is slim hangs clear
-    /// of it with nothing to catch on, and the clothes slide straight off.
-    ///
-    /// The authored ring radii cannot simply be replaced by the live capsule radius: they deliberately
-    /// sit proud of the stock capsules (a clothed thigh is nearly twice its physics capsule), and
-    /// swapping them out would yank the tube tight on every rig that works today. What a profile tells
-    /// us is only how the BODY moved relative to stock — so move the garment with it by the same ratio.
-    /// A stock profile lands on exactly 1 and reproduces the authored numbers untouched.
-    /// </summary>
-    private float BodyRadiusRatio(string boneName)
-    {
-        var stock = 0f;
-        foreach (var def in RagdollController.AllBoneDefaults)
-            if (def.Name == boneName) { stock = def.CapsuleRadius; break; }
-        if (stock <= 1e-4f) return 1f;
-
-        var live = 0f;
-        foreach (var bone in config.RagdollBoneConfigs)
-            if (bone.Name == boneName) { live = bone.CapsuleRadius; break; }
-        if (live <= 1e-4f) return 1f;
-
-        return Math.Clamp(live / stock, MinBodyRadiusRatio, MaxBodyRadiusRatio);
-    }
-
-    private GarmentRing? AddTubeRing(SkeletonAccess skel, GarmentRig rig,
-        List<RagdollController.ExternalRigBodySpec> bodySpecs, List<RagdollController.ExternalRigJointSpec> joints,
-        Vector3 skelPos, Quaternion skelRot,
-        string boneName, string axisTowardBone, float radius, int segments, float axialHalf,
-        float ringBodyMass, Vector3 baseLinear, Vector3 baseAngular, float scale)
-    {
-        if (!TryGetBoneWorldPosition(skel, skelPos, skelRot, boneName, out var center) ||
-            !TryGetBoneWorldRotation(skel, skelRot, boneName, out var boneRot))
-            return null;
-
-        var idx = boneService.ResolveBoneIndex(skel, boneName);
-        if (idx < 0 || idx >= skel.BoneCount) return null;
-
-        // Ring axis (along the limb/spine): toward the next bone, else the bone's own local Y.
-        var axis = TryGetBoneWorldPosition(skel, skelPos, skelRot, axisTowardBone, out var nextPos) &&
-                   (nextPos - center).LengthSquared() > 1e-6f
-            ? Vector3.Normalize(nextPos - center)
-            : NormalizeOrFallback(Vector3.Transform(Vector3.UnitY, boneRot), Vector3.UnitY);
-
-        // In-plane basis: seam u toward character forward projected onto the ring plane, v = axis × u.
-        var forward = Vector3.Transform(Vector3.UnitZ, boneRot);
-        var u = forward - Vector3.Dot(forward, axis) * axis;
-        u = u.LengthSquared() > 1e-6f ? Vector3.Normalize(u) : BuildAnyPerpendicular(axis);
-        var v = Vector3.Normalize(Vector3.Cross(axis, u));
-
-        var bodyRatio = BodyRadiusRatio(boneName);
-        var r = radius * bodyRatio * scale + TubeRingClearance;
-        var tangentialHalf = MathF.Max(0.02f, (MathF.PI * r / segments) * 0.92f);
-
-        if (MathF.Abs(bodyRatio - 1f) > 0.02f)
-            log.Info($"GarmentTube: ring '{boneName}' tracks the body profile — radius {radius:F3} -> {radius * bodyRatio:F3} (ratio {bodyRatio:F2})");
-
-        var ring = new GarmentRing { BoneIndex = idx, BoneName = boneName, Radius = r };
-        var bodyIndices = new int[segments];
-        var positions = new Vector3[segments];
-        for (var i = 0; i < segments; i++)
-        {
-            var theta = MathF.Tau * i / segments;
-            var radial = Vector3.Normalize(MathF.Cos(theta) * u + MathF.Sin(theta) * v);
-            var pos = center + r * radial;
-            positions[i] = pos;
-
-            var tangent = Vector3.Normalize(Vector3.Cross(axis, radial));
-            var bodyRot = QuaternionFromBasis(tangent, axis, radial);
-            var half = new Vector3(tangentialHalf, axialHalf * scale, TubeRingRadialHalf);
-
-            var bodyIndex = bodySpecs.Count;
-            var parts = new[] { new RagdollController.ExternalShapePart(half, Vector3.Zero, Quaternion.Identity) };
-            bodySpecs.Add(new RagdollController.ExternalRigBodySpec(
-                boneName, parts, MathF.Max(0.03f, ringBodyMass), pos, bodyRot, baseLinear, baseAngular));
-            rig.Bodies.Add(new GarmentRigBody
-            {
-                BoneIndex = -1,
-                BoneName = boneName,
-                ExternalIndex = bodyIndex,
-                BodyToBoneRotation = Quaternion.Identity,
-                SegmentHalfLength = 0f,
-                HalfExtents = half,
-            });
-            bodyIndices[i] = bodyIndex;
-            rig.MaxHalfExtent = MathF.Max(rig.MaxHalfExtent, MathF.Max(half.X, MathF.Max(half.Y, half.Z)));
-        }
-
-        var centroid = RingCentroid(positions);
-        var frame = ComputeRingFrame(positions, centroid, axis);
-        ring.BodyIndices = bodyIndices;
-        ring.CapturedFrameInv = Quaternion.Inverse(frame);
-        ring.CapturedBoneWorldRot = boneRot;
-        ring.CapturedOffsetLocal = Vector3.Transform(center - centroid, Quaternion.Inverse(frame));
-        ring.SmoothedFrame = frame;
-        ring.HasSmoothed = true;
-        rig.Rings.Add(ring);
-        rig.BoneIndices.Add(idx);
-
-        for (var i = 0; i < segments; i++)
-        {
-            var a = bodyIndices[i];
-            var b = bodyIndices[(i + 1) % segments];
-            var rest = (positions[i] - positions[(i + 1) % segments]).Length();
-            joints.Add(RagdollController.ExternalRigJointSpec.MakeDistanceLimit(
-                a, b, rest * 0.3f, rest * 1.05f, TubeEdgeFrequency, TubeEdgeDamping));
-        }
-
-        return ring;
-    }
-
-    // Vertical + one-diagonal-per-quad distance edges between two equal-segment rings (stacks them).
-    private void AddTubeRingToRingEdges(GarmentRig rig, List<RagdollController.ExternalRigJointSpec> joints,
-        List<RagdollController.ExternalRigBodySpec> bodySpecs, GarmentRing lower, GarmentRing upper)
-    {
-        var n = lower.BodyIndices.Length;
-        if (n == 0 || upper.BodyIndices.Length != n)
-            return;
-        for (var i = 0; i < n; i++)
-        {
-            var lo = lower.BodyIndices[i];
-            var up = upper.BodyIndices[i];
-            var restV = (bodySpecs[lo].Position - bodySpecs[up].Position).Length();
-            joints.Add(RagdollController.ExternalRigJointSpec.MakeDistanceLimit(
-                lo, up, restV * 0.2f, restV * 1.10f, TubeEdgeFrequency, TubeEdgeDamping));
-
-            var upDiag = upper.BodyIndices[(i + 1) % n];
-            var restD = (bodySpecs[lo].Position - bodySpecs[upDiag].Position).Length();
-            joints.Add(RagdollController.ExternalRigJointSpec.MakeDistanceLimit(
-                lo, upDiag, 0f, restD * 1.15f, TubeEdgeFrequency, TubeEdgeDamping));
-        }
-    }
-
-    // Y junction: connect each body of `to` to its nearest body in `from` (rings of differing segment
-    // counts, e.g. hip ring → leg top ring).
-    private void AddTubeJunctionEdges(List<RagdollController.ExternalRigJointSpec> joints,
-        List<RagdollController.ExternalRigBodySpec> bodySpecs, GarmentRing from, GarmentRing to)
-    {
-        foreach (var tb in to.BodyIndices)
-        {
-            if (tb < 0 || tb >= bodySpecs.Count) continue;
-            var tp = bodySpecs[tb].Position;
-            var best = -1;
-            var bestSq = float.MaxValue;
-            foreach (var fb in from.BodyIndices)
-            {
-                if (fb < 0 || fb >= bodySpecs.Count) continue;
-                var d = (bodySpecs[fb].Position - tp).LengthSquared();
-                if (d < bestSq) { bestSq = d; best = fb; }
-            }
-            if (best < 0) continue;
-            var rest = MathF.Sqrt(bestSq);
-            joints.Add(RagdollController.ExternalRigJointSpec.MakeDistanceLimit(
-                tb, best, rest * 0.2f, rest * 1.15f, TubeEdgeFrequency, TubeEdgeDamping));
-        }
-    }
-
-    // === Garment tube skirt chains (experimental) ===
-    // A coat's j_sk_* bones carry no physics in either rig: the tube pins each column's TOP bone to the
-    // hem ring and every tier below it rides along rigidly, and the chain rig poses them procedurally to
-    // hang straight down. Give each column a chain of bodies hanging off the hem instead and it swings
-    // and folds — and because the rig already collides with the corpse and the ground, the skirt drapes
-    // over the legs and pools on the floor rather than passing through them.
-    //
-    // Costs a body and a joint per skirt bone (~18 on a typical coat), which is why it is opt-in.
-    private const int MaxSkirtColumnJoints = 5;         // coats run 3 tiers; a cap keeps an odd rig sane
-    private const float SkirtSegmentHalfThickness = 0.012f;
-    private const float SkirtSegmentHalfLengthHint = 0.05f; // clamped against the real bone length
-    private const float SkirtSegmentMinHalfWidth = 0.03f;
-
-    private void BuildTubeSkirtChains(SkeletonAccess skel, Clone c, GarmentRig rig,
-        List<RagdollController.ExternalRigBodySpec> bodySpecs,
-        List<RagdollController.ExternalRigJointSpec> joints,
-        Vector3 skelPos, Quaternion skelRot, float scale, Vector3 baseLinear, Vector3 baseAngular)
-    {
-        if (rig.Rings.Count == 0) return;
-        var hem = rig.Rings[0];
-        if (hem.BodyIndices.Length == 0) return;
-
-        var mass = Math.Clamp(config.KoStripSkirtSegmentMass, 0.02f, 0.5f);
-        var swing = Math.Clamp(config.KoStripSkirtSwingLimit, 0.1f, 2.0f);
-        var initialSwing = Math.Clamp(config.KoStripSkirtInitialSwing, 0.05f, 1f);
-
-        // Width the panels to fill the hem between them. A fixed width leaves gaps a leg can poke
-        // straight through, and the columns are all the skirt has — so each one has to cover its own
-        // share of the circumference. Panels never collide with each other (the rig is built
-        // non-self-colliding), so erring wide costs nothing and closes the skirt.
-        var columnCount = CountSkirtColumns(skel);
-        if (columnCount == 0) return;
-
-        var panelHalfWidth = MathF.Max(
-            SkirtSegmentMinHalfWidth, MathF.PI * hem.Radius / columnCount * 0.95f);
-        var half = new Vector3(
-            panelHalfWidth, SkirtSegmentHalfLengthHint, SkirtSegmentHalfThickness * scale);
-
-        var indexByName = new Dictionary<string, int>();
-        var columns = 0;
-        var segments = 0;
-
-        for (var i = 0; i < skel.BoneCount && i < skel.ParentCount; i++)
-        {
-            if (!IsSkirtColumnTop(skel, i, out var topName)) continue;
-
-            // Walk the column down. Tier count and column count both vary by model, so follow the
-            // skeleton rather than assuming the usual a/b/c.
-            var column = new List<string> { topName };
-            var current = i;
-            while (column.Count < MaxSkirtColumnJoints)
-            {
-                var child = FirstSkirtChild(skel, current);
-                if (child < 0) break;
-                var childName = skel.HavokSkeleton->Bones[child].Name.String;
-                if (string.IsNullOrEmpty(childName)) break;
-                column.Add(childName);
-                current = child;
-            }
-
-            // One body per bone, each aimed at the next so the segment (and thus the bone it drives)
-            // comes out right; AddGarmentRigBody already owns that convention.
-            var columnBodies = new List<int>();
-            for (var tier = 0; tier < column.Count; tier++)
-            {
-                var childName = tier + 1 < column.Count ? column[tier + 1] : null;
-                if (!AddGarmentRigBody(skel, c, rig, bodySpecs, indexByName, column[tier], childName,
-                        skelPos, skelRot, half, mass, baseLinear, baseAngular))
-                    break;
-                columnBodies.Add(indexByName[column[tier]]);
-            }
-            if (columnBodies.Count == 0) continue;
-
-            // Hang the column off whichever hem body it was born nearest, then joint tier to tier. The
-            // hem ring is already the thing that follows the waist, so the skirt inherits that for free.
-            if (TryGetBoneWorldPosition(skel, skelPos, skelRot, column[0], out var topPos))
-            {
-                var anchor = NearestHemBody(hem, bodySpecs, topPos);
-                if (anchor >= 0)
-                    joints.Add(new RagdollController.ExternalRigJointSpec(
-                        anchor, columnBodies[0], topPos, swing, initialSwing));
-            }
-
-            for (var tier = 0; tier + 1 < columnBodies.Count; tier++)
-            {
-                if (!TryGetBoneWorldPosition(skel, skelPos, skelRot, column[tier + 1], out var jointPos))
-                    continue;
-                joints.Add(new RagdollController.ExternalRigJointSpec(
-                    columnBodies[tier], columnBodies[tier + 1], jointPos, swing, initialSwing));
-            }
-
-            columns++;
-            segments += columnBodies.Count;
-        }
-
-        if (columns > 0)
-            log.Info($"GearDrop: clone idx={c.ObjectIndex} skirt chains — {columns} column(s), " +
-                     $"{segments} segment(s), panel width {panelHalfWidth * 2f:F3}m");
-    }
-
-    private static int CountSkirtColumns(SkeletonAccess skel)
-    {
-        var count = 0;
-        for (var i = 0; i < skel.BoneCount && i < skel.ParentCount; i++)
-            if (IsSkirtColumnTop(skel, i, out _)) count++;
-        return count;
-    }
-
-    /// <summary>A skirt bone whose parent is NOT a skirt bone: the top of one hanging column.</summary>
-    private static bool IsSkirtColumnTop(SkeletonAccess skel, int index, out string name)
-    {
-        name = string.Empty;
-
-        var bone = skel.HavokSkeleton->Bones[index].Name.String;
-        if (bone == null || !bone.StartsWith("j_sk_", StringComparison.Ordinal)) return false;
-
-        var parent = skel.HavokSkeleton->ParentIndices[index];
-        if (parent >= 0 && parent < skel.BoneCount)
-        {
-            var parentName = skel.HavokSkeleton->Bones[parent].Name.String;
-            if (parentName != null && parentName.StartsWith("j_sk_", StringComparison.Ordinal))
-                return false;
-        }
-
-        name = bone;
-        return true;
-    }
-
-    private static int FirstSkirtChild(SkeletonAccess skel, int parent)
-    {
-        var count = Math.Min(skel.BoneCount, skel.ParentCount);
-        for (var i = 0; i < count; i++)
-        {
-            if (skel.HavokSkeleton->ParentIndices[i] != parent) continue;
-            var name = skel.HavokSkeleton->Bones[i].Name.String;
-            if (name != null && name.StartsWith("j_sk_", StringComparison.Ordinal)) return i;
-        }
-        return -1;
-    }
-
-    private static int NearestHemBody(GarmentRing hem,
-        List<RagdollController.ExternalRigBodySpec> bodySpecs, Vector3 point)
-    {
-        var best = -1;
-        var bestDistSq = float.MaxValue;
-        foreach (var bodyIndex in hem.BodyIndices)
-        {
-            if (bodyIndex < 0 || bodyIndex >= bodySpecs.Count) continue;
-            var d = (bodySpecs[bodyIndex].Position - point).LengthSquared();
-            if (d < bestDistSq) { bestDistSq = d; best = bodyIndex; }
-        }
-        return best;
-    }
-
-    // Pin each coat/robe skirt-top bone (a j_sk_* bone whose parent is not itself a skirt bone) to the
-    // nearest hem-ring body, so the hem follows the ring per-segment. Children of the top propagate.
-    private void BuildTubeSkirtAttachments(SkeletonAccess skel, GarmentRig rig,
-        List<RagdollController.ExternalRigBodySpec> bodySpecs, Vector3 skelPos, Quaternion skelRot)
-    {
-        if (rig.Rings.Count == 0) return;
-        var hem = rig.Rings[0];
-        if (hem.BodyIndices.Length == 0) return;
-
-        // Birth ring frame (stable orientation reference); ring bodies themselves spin freely (distance-
-        // limit only), so the skirt takes position from the nearest body but orientation from the frame.
-        var frameBirth = Quaternion.Normalize(Quaternion.Inverse(hem.CapturedFrameInv));
-        var frameBirthInv = Quaternion.Inverse(frameBirth);
-
-        for (var i = 0; i < skel.BoneCount && i < skel.ParentCount; i++)
-        {
-            var name = skel.HavokSkeleton->Bones[i].Name.String;
-            if (name == null || !name.StartsWith("j_sk_", StringComparison.Ordinal))
-                continue;
-            var parentIdx = skel.HavokSkeleton->ParentIndices[i];
-            if (parentIdx >= 0 && parentIdx < skel.BoneCount)
-            {
-                var parentName = skel.HavokSkeleton->Bones[parentIdx].Name.String;
-                if (parentName != null && parentName.StartsWith("j_sk_", StringComparison.Ordinal))
-                    continue; // not a top segment
-            }
-
-            if (!TryGetBoneWorldPosition(skel, skelPos, skelRot, name, out var skirtWorldPos) ||
-                !TryGetBoneWorldRotation(skel, skelRot, name, out var skirtWorldRot))
-                continue;
-
-            // Nearest hem-ring body by birth world distance.
-            var best = -1;
-            var bestDistSq = float.MaxValue;
-            foreach (var bodyIndex in hem.BodyIndices)
-            {
-                if (bodyIndex < 0 || bodyIndex >= bodySpecs.Count) continue;
-                var d = (bodySpecs[bodyIndex].Position - skirtWorldPos).LengthSquared();
-                if (d < bestDistSq) { bestDistSq = d; best = bodyIndex; }
-            }
-            if (best < 0) continue;
-
-            var bodyPos = bodySpecs[best].Position;
-            rig.SkirtAttachments.Add(new TubeSkirtAttach
-            {
-                SkirtBoneIndex = i,
-                RingBodyIndex = best,
-                LocalOffset = Vector3.Transform(skirtWorldPos - bodyPos, frameBirthInv),
-                FrameToSkirtRot = Quaternion.Normalize(frameBirthInv * skirtWorldRot),
-            });
-            rig.BoneIndices.Add(i); // driven, not propagated
-        }
-    }
-
-    private static Vector3 RingCentroid(IReadOnlyList<Vector3> positions)
-    {
-        var sum = Vector3.Zero;
-        foreach (var p in positions) sum += p;
-        return positions.Count > 0 ? sum / positions.Count : Vector3.Zero;
-    }
-
-    // Ring orientation frame: Y = ring axis (from the signed area of the polygon), Z = seam toward body[0].
-    private static Quaternion ComputeRingFrame(IReadOnlyList<Vector3> positions, Vector3 centroid, Vector3 fallbackAxis)
-    {
-        var n = Vector3.Zero;
-        var count = positions.Count;
-        for (var i = 0; i < count; i++)
-            n += Vector3.Cross(positions[i] - centroid, positions[(i + 1) % count] - centroid);
-        var axis = n.LengthSquared() > 1e-8f ? Vector3.Normalize(n) : NormalizeOrFallback(fallbackAxis, Vector3.UnitY);
-
-        var seam = positions.Count > 0 ? positions[0] - centroid : Vector3.UnitZ;
-        seam -= Vector3.Dot(seam, axis) * axis;
-        seam = seam.LengthSquared() > 1e-8f ? Vector3.Normalize(seam) : BuildAnyPerpendicular(axis);
-
-        var right = Vector3.Normalize(Vector3.Cross(axis, seam));
-        return QuaternionFromBasis(right, axis, seam);
-    }
-
-    private static Vector3 BuildAnyPerpendicular(Vector3 axis)
-    {
-        var a = Vector3.Normalize(axis);
-        var reference = MathF.Abs(a.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX;
-        return Vector3.Normalize(Vector3.Cross(a, reference));
-    }
-
-    // Quaternion from an orthonormal basis given as world X/Y/Z axes (columns of the rotation matrix).
-    private static Quaternion QuaternionFromBasis(Vector3 x, Vector3 y, Vector3 z)
-    {
-        var m = new Matrix4x4(
-            x.X, x.Y, x.Z, 0f,
-            y.X, y.Y, y.Z, 0f,
-            z.X, z.Y, z.Z, 0f,
-            0f, 0f, 0f, 1f);
-        return Quaternion.Normalize(Quaternion.CreateFromRotationMatrix(m));
-    }
-
-    /// <summary>Create the garment rig inside the GearDropController's own local simulation, used when
+    /// <summary>Create the garment rig inside the DismembermentController's own local simulation, used when
     /// no player ragdoll sim is available to host it (the slide runs on config flags alone, so without this
     /// the piece would fall back to the rigid single-body + deflate path). Mirrors RagdollController's
     /// external-rig body/joint construction against the local BEPU sim, with corpse + ground collision.</summary>
@@ -2480,6 +2123,8 @@ public unsafe class GearDropController : IDisposable
                 rig.Bodies[i] = rb;
                 rig.Shapes.AddRange(shapeList);
                 gearRigDynamicBodyHandles.Add(handle.Value);
+                if (c.GearKeepModelSlot is 1 or 3 && !IsPairedGearPiece(c))
+                    gearNoBodyContactHandles.Add(handle.Value);
             }
 
             foreach (var joint in joints)
@@ -2572,7 +2217,7 @@ public unsafe class GearDropController : IDisposable
         simulation.Solver.Add(child.LocalBody.Value, parent.LocalBody.Value, new AngularMotor
         {
             TargetVelocityLocalA = Vector3.Zero,
-            Settings = new MotorSettings(0.65f, 0.45f),
+            Settings = new MotorSettings(joint.JointFriction > 0f ? joint.JointFriction : 0.65f, 0.45f),
         });
 
         if (joint.PoseGuideMaxForce > 0f)
@@ -2738,6 +2383,7 @@ public unsafe class GearDropController : IDisposable
             if (!rb.LocalBody.HasValue)
                 continue;
             gearRigDynamicBodyHandles.Remove(rb.LocalBody.Value.Value);
+            gearNoBodyContactHandles.Remove(rb.LocalBody.Value.Value);
             RemoveConstraintsOnBody(rb.LocalBody.Value);
             try { simulation.Bodies.Remove(rb.LocalBody.Value); } catch { }
         }
@@ -2850,6 +2496,14 @@ public unsafe class GearDropController : IDisposable
             BodyToBoneOffsetLocal = new Vector3(0f, -segmentHalf, 0f),
             SegmentHalfLength = segmentHalf,
             HalfExtents = half,
+            Mass = MathF.Max(0.05f, mass),
+            DepthAxisLocal = Vector3.Transform(
+                GarmentFlatten.DepthAxis(
+                    segmentHalf > 0f
+                        ? Vector3.Transform(Vector3.UnitY, bodyRot)
+                        : ResolveGarmentAlong(skel, c, skelPos, skelRot),
+                    ResolveGarmentLateral(skel, c, skelPos, skelRot)),
+                Quaternion.Inverse(bodyRot)),
         });
         rig.BoneIndices.Add(idx);
         rig.MaxHalfExtent = MathF.Max(rig.MaxHalfExtent, MathF.Max(half.X, MathF.Max(half.Y, half.Z)));
@@ -2944,13 +2598,19 @@ public unsafe class GearDropController : IDisposable
 
     private void UpdatePcNpcCollisionStatics()
     {
-        if (!EnablePcDismemberNpcCollision || simulation == null || pcCollisionBodyHandles.Count == 0)
+        // Severed limbs collide with the player and nearby NPCs. A garment rig living in this simulation
+        // (the player's ragdoll was not running when it was created) needs the player's body too, or the
+        // loose part of the garment passes straight through it.
+        var limbsNeedBodies = EnablePcDismemberNpcCollision && pcCollisionBodyHandles.Count > 0;
+        if (simulation == null || (!limbsNeedBodies && !HasLocalGarmentRig()))
         {
             ClearPcNpcCollisionStatics();
             return;
         }
 
-        var addresses = PcDismemberNpcCollisionProvider?.Invoke() ?? Array.Empty<nint>();
+        var addresses = limbsNeedBodies
+            ? PcDismemberNpcCollisionProvider?.Invoke() ?? Array.Empty<nint>()
+            : Array.Empty<nint>();
         var nextAddresses = new HashSet<nint>();
         var playerAddress = Core.Services.ObjectTable.LocalPlayer?.Address ?? nint.Zero;
         if (playerAddress != nint.Zero)
@@ -2973,6 +2633,13 @@ public unsafe class GearDropController : IDisposable
         {
             foreach (var state in pcNpcCollisionStates)
             {
+                if (state.UsesRagdollDebug &&
+                    (PlayerRagdollController == null || !PlayerRagdollController.IsSimulationReady ||
+                     state.RagdollGeometryGeneration != PlayerRagdollController.MeshGeometryGeneration))
+                {
+                    rebuild = true;
+                    break;
+                }
                 if (!state.UsesRagdollDebug && TryGetRagdollDebugCapsules(state.Address, out _))
                 {
                     rebuild = true;
@@ -2993,6 +2660,14 @@ public unsafe class GearDropController : IDisposable
             pcNpcCollisionStates[i] = UpdatePcNpcCollisionState(pcNpcCollisionStates[i]);
 
         WakePcCollisionBodies();
+    }
+
+    private bool HasLocalGarmentRig()
+    {
+        foreach (var c in clones)
+            if (c.GearGarmentRig is { IsLocal: true } && c.GearKeepModelSlot is 1 or 3 && !IsPairedGearPiece(c))
+                return true;
+        return false;
     }
 
     private void BuildPcNpcCollision(nint address)
@@ -3114,6 +2789,7 @@ public unsafe class GearDropController : IDisposable
         foreach (var cap in capsules)
         {
             var shape = CreateRagdollMirrorShape(cap);
+            if (!shape.Exists) continue;
             var handle = simulation.Bodies.Add(BodyDescription.CreateKinematic(
                 new RigidPose(cap.Position, cap.Orientation),
                 new CollidableDescription(shape, 0.04f),
@@ -3137,11 +2813,38 @@ public unsafe class GearDropController : IDisposable
             Address = address,
             BoneStatics = statics,
             UsesRagdollDebug = true,
+            RagdollGeometryGeneration = PlayerRagdollController!.MeshGeometryGeneration,
         });
     }
 
     private TypedIndex CreateRagdollMirrorShape(RagdollController.DebugCapsule cap)
     {
+        if (cap.ColliderShape == RagdollController.RagdollColliderShape.Mesh)
+        {
+            if (bufferPool == null || PlayerRagdollController == null) return default;
+            foreach (var surface in PlayerRagdollController.GetCharacterSurfaceDebugBones(CharacterSurfaceUsage.Physics))
+            {
+                if (surface.Name != cap.Name || surface.Indices.Length < 3) continue;
+                var vertices = surface.Vertices.Span;
+                var indices = surface.Indices.Span;
+                bufferPool.Take<Triangle>(indices.Length / 3 * 2, out var triangles);
+                var inverse = Quaternion.Inverse(cap.Orientation);
+                for (var i = 0; i < indices.Length / 3; i++)
+                {
+                    var index = i * 3;
+                    var a = Vector3.Transform(vertices[indices[index]] - cap.Position, inverse);
+                    var b = Vector3.Transform(vertices[indices[index + 1]] - cap.Position, inverse);
+                    var c = Vector3.Transform(vertices[indices[index + 2]] - cap.Position, inverse);
+                    triangles[i * 2] = new Triangle(a, b, c);
+                    triangles[i * 2 + 1] = new Triangle(a, c, b);
+                }
+                var mesh = new BepuPhysics.Collidables.Mesh(triangles, Vector3.One, bufferPool);
+                return simulation!.Shapes.Add(mesh);
+            }
+            // A mesh body must never silently turn back into a capsule in the
+            // separate dropped-garment simulation.
+            return default;
+        }
         if (cap.ColliderShape == RagdollController.RagdollColliderShape.Box)
         {
             var h = cap.BoxHalfExtents;
@@ -3282,8 +2985,38 @@ public unsafe class GearDropController : IDisposable
             if (!TryFindRagdollCapsule(capsules, bs.BoneName, out var cap))
                 continue;
 
+            // A source rebuild can replace a capsule with a mesh, and shape indices
+            // index separate batches. Never dereference an old index as another type.
+            if (cap.ColliderShape == RagdollController.RagdollColliderShape.Mesh &&
+                bs.Shape.Type != BepuPhysics.Collidables.Mesh.Id)
+            {
+                state.RagdollGeometryGeneration = -1;
+                return state;
+            }
+
             MoveKinematic(bs.Handle, cap.Position, cap.Orientation,
                 ref bs.PreviousPosition, ref bs.PreviousOrientation, ref bs.HasPreviousPose);
+            if (cap.ColliderShape == RagdollController.RagdollColliderShape.Mesh && PlayerRagdollController != null)
+            {
+                foreach (var surface in PlayerRagdollController.GetCharacterSurfaceDebugBones(CharacterSurfaceUsage.Physics))
+                {
+                    if (surface.Name != cap.Name) continue;
+                    if (bs.MeshScratch == null || bs.MeshScratch.Length != surface.Vertices.Length)
+                        bs.MeshScratch = new Vector3[surface.Vertices.Length];
+                    var inverse = Quaternion.Inverse(cap.Orientation);
+                    var vertices = surface.Vertices.Span;
+                    for (var vertex = 0; vertex < vertices.Length; vertex++)
+                        bs.MeshScratch[vertex] = Vector3.Transform(vertices[vertex] - cap.Position, inverse);
+                    ref var mesh = ref simulation.Shapes.GetShape<BepuPhysics.Collidables.Mesh>(bs.Shape.Index);
+                    if (!MeshSurfaceRefitter.Refit(ref mesh, bs.MeshScratch, surface.Indices.Span))
+                    {
+                        state.RagdollGeometryGeneration = -1;
+                        return state;
+                    }
+                    simulation.Bodies.GetBodyReference(bs.Handle).UpdateBounds();
+                    break;
+                }
+            }
             state.BoneStatics[i] = bs;
         }
 
@@ -3372,28 +3105,22 @@ public unsafe class GearDropController : IDisposable
     private bool UpdateClone(Clone c)
     {
         if (c.Chara == null) return false;
-
-        if (c.Armed && config.KoStripCloneAutoExpireEnabled)
+        if (c.GearOperation?.IsCancelled == true) return false;
+        if (c.GlamourSyncFailed)
+            return false;
+        if (c.GlamourBase64 != null)
         {
-            c.ArmedElapsed += frameDt;
-            var duration = MathF.Max(1f, config.KoStripCloneAutoExpireSeconds);
-            if (c.ArmedElapsed >= duration)
-                return false; // auto-expire — see Configuration.KoStripCloneAutoExpireEnabled
-
-            // Fade out over the final quarter of the lifetime instead of popping out of existence.
-            var fadeStart = duration * (1f - CloneAutoExpireFadeFraction);
-            if (c.ArmedElapsed >= fadeStart)
-            {
-                var fadeT = (c.ArmedElapsed - fadeStart) / (duration - fadeStart);
-                ((Character*)c.Chara)->Alpha = 1f - Math.Clamp(fadeT, 0f, 1f);
-            }
+            // A successful ApplyState call can merely enqueue a Penumbra redraw. Do not touch model
+            // pointers or freeze a pose until the replacement DrawObject contains the captured live
+            // appearance; doing so here used to lock a clone to the actor's real equipment.
+            HideEntireBody(c);
+            return true;
         }
-
         var drawObj = ((GameObject*)c.Chara)->DrawObject;
         if (drawObj == null) return !c.Armed;
         ApplyCloneDrawScale(c, drawObj);
 
-        var skelN = boneService.TryGetSkeleton((nint)c.Chara);
+        var skelN = boneService.TryGetSkeleton((nint)c.Chara, synchronizePose: c.GearRealAttachmentRequested);
         if (skelN == null) return !c.Armed;
         var skel = skelN.Value;
 
@@ -3601,6 +3328,28 @@ public unsafe class GearDropController : IDisposable
         HideWeapons(c);
         if (c.GearHideSkin) HideSkinMaterials(c); // clothing: drop the baked-in body skin, keep the cloth
 
+        // Auto-recycle: a dropped piece left lying around indefinitely is exactly what can survive
+        // into a zone change and hit the same unsafe-write crash class the rest of this cleanup path
+        // already exists to avoid — despawning it proactively, well before that, is the whole point.
+        // Ported from RagdollSystem (https://github.com/zysilm/RagdollSystem), off by default here.
+        if (c.Armed && !c.GearTethered && config.KoStripCloneAutoExpireEnabled)
+        {
+            c.GearAutoExpireElapsed += frameDt;
+            var duration = MathF.Max(1f, config.KoStripCloneAutoExpireSeconds);
+            if (c.GearAutoExpireElapsed >= duration)
+                return false;
+
+            // Fade out over the final quarter of the lifetime instead of popping out of existence.
+            // Character.Alpha is a plain field write, not a transform/scale touch, so it doesn't carry
+            // the per-frame write risk that ruled out an animated scale-to-zero for this same purpose.
+            var fadeStart = duration * (1f - GearAutoExpireFadeFraction);
+            if (c.GearAutoExpireElapsed >= fadeStart)
+            {
+                var fadeT = (c.GearAutoExpireElapsed - fadeStart) / (duration - fadeStart);
+                ((Character*)c.Chara)->Alpha = 1f - Math.Clamp(fadeT, 0f, 1f);
+            }
+        }
+
         if (!c.Armed)
         {
             // Keep the clone parked off-screen until the kept gear model is actually loaded, so a full
@@ -3615,6 +3364,18 @@ public unsafe class GearDropController : IDisposable
                 }
                 return true;
             }
+
+            if (c.GearOperation is { IsCommitted: false } operation)
+            {
+                operation.Ready();
+                HideEntireBody(c);
+                return true; // Original stays visible until KoStrip commits the whole slot.
+            }
+
+            // Real attachment owns persistent state and never enters the free-drop/expiry path.
+            // A missing or incompatible source retires the clone instead of releasing it to the floor.
+            if (c.GearRealAttachmentRequested)
+                return UpdateRealAttachment(skel, c);
 
             if (!TryApplyLiveGarmentBindPose(skel, c))
                 ApplyHandoffPose(skel, c);
@@ -3709,6 +3470,7 @@ public unsafe class GearDropController : IDisposable
                         new CollidableDescription(shape, 0.04f),
                         new BodyActivityDescription(0.01f)));
                     gearDynamicBodyHandles.Add(c.Body.Value.Value);
+                    gearNoBodyContactHandles.Add(c.Body.Value.Value);
                     SeedGearBodyVelocity(c.Body.Value, c);
                     (c.GroundTile, c.GroundShape) = CreateTerrainPatch(spawnPos.X, spawnPos.Z, spawnPos.Y);
                     RegisterPcCollisionBodies(c);
@@ -3839,6 +3601,8 @@ public unsafe class GearDropController : IDisposable
         if (rig == null || rig.Bodies.Count == 0)
             return true;
 
+        DriveGarmentTetherPins(c, rig);
+
         var posSum = Vector3.Zero;
         var linearSum = Vector3.Zero;
         var angularSum = Vector3.Zero;
@@ -3889,7 +3653,7 @@ public unsafe class GearDropController : IDisposable
         var relaxUntilFrame = GarmentSwingHoldFrameCount(c) + GarmentSwingRelaxFrameCount(c);
         if (c.GearArmedFrames <= relaxUntilFrame + substepsThisFrame)
         {
-            var swingFactor = GarmentSwingFactor(c);
+            var swingFactor = c.GearTethered ? 1f : MathF.Max(GarmentSwingFactor(c), GarmentLimpness(rig));
             if (rig.IsLocal)
                 RelaxLocalGarmentRigSwings(rig, swingFactor);
             else
@@ -3898,15 +3662,13 @@ public unsafe class GearDropController : IDisposable
         var poseGuideUntilFrame = GarmentPoseGuideFrameCount(c);
         if (poseGuideUntilFrame > 0 && c.GearArmedFrames <= poseGuideUntilFrame + substepsThisFrame)
         {
-            var poseGuideStrength = GarmentPoseGuideStrength(c);
+            var poseGuideStrength = c.GearTethered ? 0f : GarmentPoseGuideStrength(c) * (1f - GarmentLimpness(rig));
             if (rig.IsLocal)
                 ApplyLocalGarmentRigPoseGuidance(rig, poseGuideStrength);
             else
                 PlayerRagdollController?.ApplyExternalRigPoseGuidance(c.GearRagdollRig, poseGuideStrength);
         }
-        // The tube wraps the corpse and slides on real contacts; the handoff drag (an artificial pull
-        // toward the body) would fight that, so it is chain-rig only.
-        if (!rig.IsTube)
+        if (!c.GearTethered) // the handoff drag pulls the whole rig back toward the body; a half-off garment is being pulled away
             ApplyGarmentHandoffDrag(c, avgPos, avgLinear);
         MaybeResampleGearGround(c, avgPos);
 
@@ -3915,7 +3677,7 @@ public unsafe class GearDropController : IDisposable
 
         c.GearDeflateFrames = 0;
         c.GearGroundVisualOffset = 0f;
-        var rootRot = ResolveGarmentRigRootRotation(c);
+        var rootRot = ResolveGarmentRigRootRotation(skel, c, rig);
         var rootPos = ResolveGarmentRigRootPosition(skel, c, rig, avgPos, rootRot);
         SetCloneBaseTransform(c, rootPos, rootRot);
         if (drawObj != null)
@@ -3925,15 +3687,227 @@ public unsafe class GearDropController : IDisposable
             return true;
 
         DriveGarmentRigBones(skel, c, rig, skelPos, skelRot);
-        // Chain rig drives the skirt hang explicitly; the tube's hem ring already drives j_kosi, so the
-        // skirt bones propagate from it — a second skirt driver would fight the ring.
-        if (c.GearKeepModelSlot == 1 && !rig.IsTube)
+        if (c.GearKeepModelSlot == 1)
             DriveSkirtHang(skel, c);
+        if (c.GearKeepModelSlot is 1 or 3 && !IsPairedGearPiece(c))
+            ApplyGarmentFlatten(skel, c, rig, skelPos, skelRot);
         return true;
     }
 
-    private static Quaternion ResolveGarmentRigRootRotation(Clone c)
+    // The body's left-right direction at the moment the rig is built, from the shoulders (top) or hips
+    // (lower garment). Bone-local axes are not a reliable front/side reference, joint positions are.
+    private Vector3 ResolveGarmentLateral(SkeletonAccess skel, Clone c, Vector3 skelPos, Quaternion skelRot)
     {
+        var (left, right) = c.GearKeepModelSlot is 3 or 4 ? ("j_asi_a_l", "j_asi_a_r") : ("j_ude_a_l", "j_ude_a_r");
+        if (TryGetBoneWorldPosition(skel, skelPos, skelRot, left, out var l) &&
+            TryGetBoneWorldPosition(skel, skelPos, skelRot, right, out var r) &&
+            (r - l).LengthSquared() > 1e-4f)
+            return Vector3.Normalize(r - l);
+        return Vector3.Transform(Vector3.UnitX, skelRot);
+    }
+
+    // Head-to-foot direction of the garment for a body that has no segment of its own (the waist of a
+    // lower garment sits on a bare bone, whose own axes say nothing reliable about the body).
+    private Vector3 ResolveGarmentAlong(SkeletonAccess skel, Clone c, Vector3 skelPos, Quaternion skelRot)
+    {
+        if (TryGetBoneWorldPosition(skel, skelPos, skelRot, "j_kosi", out var waist))
+        {
+            var sum = Vector3.Zero;
+            foreach (var name in c.GearKeepModelSlot is 3 or 4 ? new[] { "j_asi_b_l", "j_asi_b_r" } : new[] { "j_sebo_c" })
+                if (TryGetBoneWorldPosition(skel, skelPos, skelRot, name, out var p)) sum += p - waist;
+            if (sum.LengthSquared() > 1e-4f) return Vector3.Normalize(sum);
+        }
+        return Vector3.Transform(Vector3.UnitY, skelRot);
+    }
+
+    // Collapse every rig segment that no longer has the body inside it: the bone it drives (and the
+    // bones hanging off that one) lose their front/back depth, and once fully flat the segment's
+    // collision box is swapped for a thin one so it can lie flat and stack. Segments still wrapping the
+    // body keep their worn volume.
+    private void ApplyGarmentFlatten(SkeletonAccess skel, Clone c, GarmentRig rig, Vector3 skelPos, Quaternion skelRot)
+    {
+        var count = rig.Bodies.Count;
+        if (rig.Flatten.Length != count)
+        {
+            rig.Flatten = new float[count];
+            rig.FlattenShapeApplied = new bool[count];
+        }
+
+        Span<GarmentFlatten.Segment> bodySegments = stackalloc GarmentFlatten.Segment[count];
+        var bodySegmentCount = CollectSourceBodySegments(c, rig, bodySegments);
+
+        var skelRotInv = Quaternion.Inverse(skelRot);
+        Span<int> ownerOfBone = skel.BoneCount <= 512 ? stackalloc int[skel.BoneCount] : new int[skel.BoneCount];
+        ownerOfBone.Fill(-1);
+        Span<Vector3> depthModel = stackalloc Vector3[count];
+        Span<float> scale = stackalloc float[count];
+        var anyFlat = false;
+
+        for (var b = 0; b < count; b++)
+        {
+            var rb = rig.Bodies[b];
+            scale[b] = 1f;
+            if (!TryGetGarmentRigBodyPose(c, rb, out var bodyPos, out var bodyRot, out _, out _))
+                continue;
+
+            bodyRot = Quaternion.Normalize(bodyRot);
+            if (!rig.FlattenShapeApplied[b] && !(rb.Pinned && !rig.TetherLost))
+            {
+                var off = GarmentFlatten.IsOffBody(bodyPos, bodySegments[..bodySegmentCount],
+                    MathF.Max(rb.HalfExtents.X, rb.HalfExtents.Z));
+                rig.Flatten[b] = GarmentFlatten.Advance(rig.Flatten[b], off, frameDt);
+                if (rig.Flatten[b] >= 1f)
+                {
+                    // A box built along a limb/spine segment has its length on Y; one sitting on a bare
+                    // bone (the waist of a lower garment) may have its depth on any axis.
+                    var depth = rb.DepthAxisLocal;
+                    var depthAxis = MathF.Abs(depth.X) > MathF.Abs(depth.Z) ? 0 : 2;
+                    if (rb.SegmentHalfLength <= 0f && MathF.Abs(depth.Y) > MathF.Max(MathF.Abs(depth.X), MathF.Abs(depth.Z)))
+                        depthAxis = 1;
+                    rig.FlattenShapeApplied[b] = TrySetGarmentRigBodyShape(c, rig, rb,
+                        GarmentFlatten.CollapsedHalfExtents(rb.HalfExtents, depthAxis));
+                    // The top is created without corpse contacts because it is born around the torso. A
+                    // segment that has left the body and gone flat can rest on the corpse like cloth.
+                    if (rig.FlattenShapeApplied[b] && (c.GearKeepModelSlot == 1 || c.GearTethered) && c.GearRagdollRig != null)
+                        PlayerRagdollController?.SetExternalRigBodyRagdollContact(c.GearRagdollRig, rb.ExternalIndex, true);
+                    else if (rig.FlattenShapeApplied[b] && rb.LocalBody.HasValue)
+                        gearNoBodyContactHandles.Remove(rb.LocalBody.Value.Value);
+                }
+            }
+
+            scale[b] = GarmentFlatten.ThicknessScale(rig.Flatten[b]);
+            if (scale[b] >= 0.999f || rb.BoneIndex < 0 || rb.BoneIndex >= skel.BoneCount)
+            {
+                scale[b] = 1f;
+                continue;
+            }
+
+            depthModel[b] = Vector3.Transform(Vector3.Transform(rb.DepthAxisLocal, bodyRot), skelRotInv);
+            ownerOfBone[rb.BoneIndex] = b;
+            anyFlat = true;
+        }
+
+        if (!anyFlat)
+            return;
+
+        // Bones the rig does not drive follow the nearest driven ancestor (parents precede children).
+        var boneCount = Math.Min(skel.BoneCount, skel.ParentCount);
+        for (var i = 0; i < boneCount; i++)
+        {
+            var owner = ownerOfBone[i];
+            if (owner < 0 && !rig.BoneIndices.Contains(i))
+            {
+                var parent = skel.HavokSkeleton->ParentIndices[i];
+                if (parent >= 0 && parent < i) owner = ownerOfBone[parent];
+                ownerOfBone[i] = owner;
+            }
+            if (owner < 0 || scale[owner] >= 1f)
+                continue;
+
+            var rigBone = rig.Bodies[owner].BoneIndex;
+            ref var m = ref skel.Pose->ModelPose.Data[i];
+            if (i != rigBone)
+            {
+                ref var root = ref skel.Pose->ModelPose.Data[rigBone];
+                var moved = GarmentFlatten.FlattenPoint(
+                    new Vector3(m.Translation.X, m.Translation.Y, m.Translation.Z),
+                    new Vector3(root.Translation.X, root.Translation.Y, root.Translation.Z),
+                    depthModel[owner], scale[owner]);
+                m.Translation.X = moved.X; m.Translation.Y = moved.Y; m.Translation.Z = moved.Z;
+            }
+
+            var rotation = Quaternion.Normalize(new Quaternion(m.Rotation.X, m.Rotation.Y, m.Rotation.Z, m.Rotation.W));
+            switch (GarmentFlatten.NearestLocalAxis(rotation, depthModel[owner]))
+            {
+                case 0: m.Scale.X *= scale[owner]; break;
+                case 1: m.Scale.Y *= scale[owner]; break;
+                default: m.Scale.Z *= scale[owner]; break;
+            }
+        }
+    }
+
+    // Where the body's own segments are, for the off-body test: the ragdoll's bone capsules when the rig
+    // lives in the ragdoll (its pose is the physical one), otherwise the live source skeleton.
+    private int CollectSourceBodySegments(Clone c, GarmentRig rig, Span<GarmentFlatten.Segment> segments)
+    {
+        var n = 0;
+        var ragdoll = PlayerRagdollController;
+        if (c.GearRagdollRig != null && ragdoll != null)
+        {
+            foreach (var rb in rig.Bodies)
+            {
+                if (n >= segments.Length || !ragdoll.TryGetBoneCapsule(rb.BoneName, out var capsule)) continue;
+                var axis = Vector3.Transform(Vector3.UnitY, capsule.Orientation) * capsule.HalfLength;
+                segments[n++] = new GarmentFlatten.Segment(capsule.Center - axis, capsule.Center + axis);
+            }
+            if (n > 0) return n;
+        }
+
+        if (objectTable.LocalPlayer is not { } player || player.Address != c.SourceAddress) return 0;
+        var sourceN = boneService.TryGetSkeleton(c.SourceAddress);
+        if (sourceN == null || !TryGetSkeletonWorldTransform(sourceN.Value, out var sourcePos, out var sourceRot)) return 0;
+        var source = sourceN.Value;
+        var boneCount = Math.Min(source.BoneCount, source.ParentCount);
+        foreach (var rb in rig.Bodies)
+        {
+            if (n >= segments.Length || rb.BoneIndex < 0 || rb.BoneIndex >= boneCount) continue;
+            ref var bone = ref source.Pose->ModelPose.Data[rb.BoneIndex];
+            var a = ModelToWorld(new Vector3(bone.Translation.X, bone.Translation.Y, bone.Translation.Z), sourcePos, sourceRot);
+            var b = a;
+            if (rb.SegmentHalfLength > 0f)
+            {
+                // The garment segment's own axis on the live bone: where this piece sat when worn.
+                var rotation = Quaternion.Normalize(sourceRot * new Quaternion(bone.Rotation.X, bone.Rotation.Y, bone.Rotation.Z, bone.Rotation.W));
+                var along = Vector3.Transform(Vector3.UnitY, Quaternion.Normalize(rotation * Quaternion.Inverse(rb.BodyToBoneRotation)));
+                b = a + along * (rb.SegmentHalfLength * 2f);
+            }
+            segments[n++] = new GarmentFlatten.Segment(a, b);
+        }
+        return n;
+    }
+
+    private bool TrySetGarmentRigBodyShape(Clone c, GarmentRig rig, GarmentRigBody rb, Vector3 half)
+    {
+        if (c.GearRagdollRig != null)
+            return PlayerRagdollController?.TrySetExternalRigBodyShape(c.GearRagdollRig, rb.ExternalIndex,
+                new[] { new RagdollController.ExternalShapePart(half, Vector3.Zero, Quaternion.Identity) }, rb.Mass) == true;
+
+        if (!rb.LocalBody.HasValue || simulation == null)
+            return false;
+
+        try
+        {
+            var box = new Box(half.X * 2f, half.Y * 2f, half.Z * 2f);
+            var inertia = box.ComputeInertia(rb.Mass);
+            var shape = simulation.Shapes.Add(box);
+            simulation.Bodies.SetShape(rb.LocalBody.Value, shape);
+            simulation.Bodies.SetLocalInertia(rb.LocalBody.Value, in inertia);
+            var flattened = simulation.Bodies.GetBodyReference(rb.LocalBody.Value);
+            flattened.Awake = true;
+            rig.Shapes.Add(shape); // the replaced shape stays listed too; both are released with the rig
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log.Warning(ex, "GearDrop: failed to flatten a garment rig body");
+            return true; // do not retry every frame
+        }
+    }
+
+    private Quaternion ResolveGarmentRigRootRotation(SkeletonAccess skel, Clone c, GarmentRig rig)
+    {
+        // A legs model contains vertices influenced by the skeleton/root frame as well as the five
+        // explicitly driven waist/thigh/knee bones. If its root stays at the handoff rotation while
+        // the waist rigid body tumbles, those two influence groups pull apart into long thin strips.
+        // Reconstruct the clone root from the live waist body and the captured waist model rotation.
+        // Upper garments retain their established handoff frame.
+        if (c.GearKeepModelSlot == 3 &&
+            TryGetGarmentRigBoneWorldTransform(c, rig, "j_kosi", out _, out var waistWorldRot) &&
+            TryCapturedModelRot(skel, c, "j_kosi", out var waistModelRot))
+        {
+            return Quaternion.Normalize(waistWorldRot * Quaternion.Inverse(waistModelRot));
+        }
+
         var rot = c.GearVisualBindHasLastPose
             ? c.GearVisualBindLastRootRot
             : c.Handoff?.SkeletonRot ?? c.SeveranceWorldRot;
@@ -3958,7 +3932,7 @@ public unsafe class GearDropController : IDisposable
             }
         }
 
-        if (c.GearKeepModelSlot != 1 ||
+        if (c.GearKeepModelSlot is not (1 or 3) ||
             !TryGetGarmentRigBoneWorldPosition(c, rig, "j_kosi", out var waistWorld))
         {
             return fallback;
@@ -3972,7 +3946,18 @@ public unsafe class GearDropController : IDisposable
 
     private bool TryGetGarmentRigBoneWorldPosition(Clone c, GarmentRig rig, string boneName, out Vector3 boneWorldPos)
     {
+        return TryGetGarmentRigBoneWorldTransform(c, rig, boneName, out boneWorldPos, out _);
+    }
+
+    private bool TryGetGarmentRigBoneWorldTransform(
+        Clone c,
+        GarmentRig rig,
+        string boneName,
+        out Vector3 boneWorldPos,
+        out Quaternion boneWorldRot)
+    {
         boneWorldPos = Vector3.Zero;
+        boneWorldRot = Quaternion.Identity;
         foreach (var rb in rig.Bodies)
         {
             if (!string.Equals(rb.BoneName, boneName, StringComparison.Ordinal))
@@ -3981,9 +3966,9 @@ public unsafe class GearDropController : IDisposable
             if (!TryGetGarmentRigBodyPose(c, rb, out var bodyPos, out var bodyRot, out _, out _))
                 return false;
 
-            boneWorldPos = bodyPos;
             bodyRot = Quaternion.Normalize(bodyRot);
-            boneWorldPos += Vector3.Transform(rb.BodyToBoneOffsetLocal, bodyRot);
+            boneWorldPos = bodyPos + Vector3.Transform(rb.BodyToBoneOffsetLocal, bodyRot);
+            boneWorldRot = Quaternion.Normalize(bodyRot * rb.BodyToBoneRotation);
             return true;
         }
 
@@ -4031,9 +4016,6 @@ public unsafe class GearDropController : IDisposable
             result.OriginalRotations[i] = Quaternion.Normalize(new Quaternion(m.Rotation.X, m.Rotation.Y, m.Rotation.Z, m.Rotation.W));
         }
 
-        if (rig.IsTube)
-            DriveTubeRings(skel, c, rig, result, skelPos, skelRot, skelRotInv);
-
         foreach (var rb in rig.Bodies)
         {
             if (rb.BoneIndex < 0 || rb.BoneIndex >= skel.BoneCount)
@@ -4071,72 +4053,6 @@ public unsafe class GearDropController : IDisposable
             var newRot = Quaternion.Normalize(parentDelta * result.OriginalRotations[i]);
 
             boneService.WriteBoneTransform(skel, i, newPos, newRot, result);
-        }
-    }
-
-    // Drive each tube ring's spine bone from the ring's live centroid + orientation frame. The bone rides
-    // the ring: bone world rot = frame * capturedFrameInv * capturedBoneRot; sleeves/skirt propagate from
-    // these driven spine bones in the parent-propagation loop above.
-    private void DriveTubeRings(SkeletonAccess skel, Clone c, GarmentRig rig,
-        BoneModificationResult result, Vector3 skelPos, Quaternion skelRot, Quaternion skelRotInv)
-    {
-        foreach (var ring in rig.Rings)
-        {
-            if (ring.BoneIndex < 0 || ring.BoneIndex >= skel.BoneCount || ring.BodyIndices.Length == 0)
-                continue;
-
-            var positions = new Vector3[ring.BodyIndices.Length];
-            var ok = true;
-            for (var i = 0; i < ring.BodyIndices.Length; i++)
-            {
-                var bodyListIndex = ring.BodyIndices[i];
-                if (bodyListIndex < 0 || bodyListIndex >= rig.Bodies.Count ||
-                    !TryGetGarmentRigBodyPose(c, rig.Bodies[bodyListIndex], out var pos, out _, out _, out _))
-                {
-                    ok = false;
-                    break;
-                }
-                positions[i] = pos;
-            }
-            if (!ok) continue;
-
-            var centroid = RingCentroid(positions);
-            var fallbackAxis = Vector3.Transform(Vector3.UnitY, ring.SmoothedFrame);
-            var frame = ComputeRingFrame(positions, centroid, fallbackAxis);
-            if (ring.HasSmoothed)
-                frame = Quaternion.Slerp(ring.SmoothedFrame, frame, TubeRingFrameSmooth);
-            frame = Quaternion.Normalize(frame);
-            ring.SmoothedFrame = frame;
-            ring.HasSmoothed = true;
-
-            var boneWorldRot = Quaternion.Normalize(frame * ring.CapturedFrameInv * ring.CapturedBoneWorldRot);
-            var boneWorldPos = centroid + Vector3.Transform(ring.CapturedOffsetLocal, frame);
-
-            var modelPos = Vector3.Transform(boneWorldPos - skelPos, skelRotInv);
-            var modelRot = Quaternion.Normalize(skelRotInv * boneWorldRot);
-            boneService.WriteBoneTransform(skel, ring.BoneIndex, modelPos, modelRot, result);
-        }
-
-        // Skirt-top bones ride their pinned hem-ring body's position, oriented by the (stable) hem ring
-        // frame — the ring bodies spin freely, so their orientation must not drive the skirt. Children
-        // propagate from these writes in the propagation pass.
-        if (rig.SkirtAttachments.Count > 0 && rig.Rings.Count > 0)
-        {
-            var hemFrame = rig.Rings[0].SmoothedFrame;
-            foreach (var attach in rig.SkirtAttachments)
-            {
-                if (attach.SkirtBoneIndex < 0 || attach.SkirtBoneIndex >= skel.BoneCount ||
-                    attach.RingBodyIndex < 0 || attach.RingBodyIndex >= rig.Bodies.Count)
-                    continue;
-                if (!TryGetGarmentRigBodyPose(c, rig.Bodies[attach.RingBodyIndex], out var bodyPos, out _, out _, out _))
-                    continue;
-
-                var skirtWorldPos = bodyPos + Vector3.Transform(attach.LocalOffset, hemFrame);
-                var skirtWorldRot = Quaternion.Normalize(hemFrame * attach.FrameToSkirtRot);
-                var modelPos = Vector3.Transform(skirtWorldPos - skelPos, skelRotInv);
-                var modelRot = Quaternion.Normalize(skelRotInv * skirtWorldRot);
-                boneService.WriteBoneTransform(skel, attach.SkirtBoneIndex, modelPos, modelRot, result);
-            }
         }
     }
 
@@ -4198,8 +4114,11 @@ public unsafe class GearDropController : IDisposable
             ? skeletonRotation
             : c.SeveranceWorldRot;
 
-    private bool IsDeflatableGear(Clone c)
-        => c.GearKeepModelSlot >= 0 && config.IsKoStripCollapseEnabled(c.GearKeepModelSlot);
+    // Which dropped pieces flatten like cloth once they settle. Body/Legs/Hands/Feet normally ride an
+    // equipment rig and skip deflate entirely (ShouldSkipGarmentDeflate); this only decides the hat and
+    // the single-body fallback when a rig cannot be built. Gloves and accessories keep their rigid shape.
+    private static bool IsDeflatableGear(Clone c)
+        => c.GearKeepModelSlot is 0 or 1 or 3 or 4;
 
     private static bool IsPairedGearPiece(Clone c)
         => !string.IsNullOrEmpty(c.GearHiddenOppositeRootBone) && c.GearKeepModelSlot is 2 or 4;
@@ -4246,19 +4165,16 @@ public unsafe class GearDropController : IDisposable
         => c.GearKeepModelSlot is 1 or 3;
 
     private bool UseAdvancedGarmentPhysics(Clone c)
-        => config.KoStripPhysicsDropClothing &&
-           config.KoStripAdvancedClothPhysics &&
-           IsGarmentHandoffGear(c);
+        => config.KoStripPhysicsDropClothing && IsGarmentHandoffGear(c);
 
     // Gloves/boots are rigid, but they use the same host-ragdoll/local-rig lifecycle and bone drive as
     // body/legs. Each side is a one-body rig, which guarantees a real dynamic collider without deflating.
     private bool UseEquipmentRig(Clone c)
         => UseAdvancedGarmentPhysics(c) || IsPairedGearPiece(c);
 
-    // Advanced garments (slot 1/3 with cloth physics on) never do the visual "deflate" squash: an
-    // articulated rig settles them, and even the single-body fallback (rig couldn't build) should just
-    // rest, not squash — the squash-through-body/standing-up artifacts are exactly what we're removing.
-    // Legacy (advanced off) garments and rigid slots (hat/gloves/boots) keep deflate.
+    // Body/legs garments never do the visual "deflate" squash: an articulated rig settles them, and even
+    // the single-body fallback (rig couldn't build) should just rest, not squash. Pieces on a rig skip it
+    // too; the hat and rig-less fallbacks keep deflate.
     private bool ShouldSkipGarmentDeflate(Clone c)
         => c.GearGarmentRig != null || UseAdvancedGarmentPhysics(c);
 
@@ -4270,49 +4186,16 @@ public unsafe class GearDropController : IDisposable
         if (!c.GearVisualBindStarted)
         {
             c.GearVisualBindStarted = true;
-            // Manual-mode countdown length, in 60fps-equivalent frames (decrements by substepsThisFrame,
-            // so real wall-clock seconds at any framerate). 0s => 0 frames => drops immediately.
-            c.GearVisualBindFramesTotal = Math.Max(0, (int)MathF.Round(config.KoStripClothHoldSeconds * 60f));
-            c.GearVisualBindFramesRemaining = c.GearVisualBindFramesTotal;
             c.GearBindElapsedFrames = 0;
             c.GearBindRestFrames = 0;
             c.GearBindSlip = 0f;
-            c.GearBindGroundY = float.NegativeInfinity;
-            c.GearBindHalf = Vector3.Zero;
-            c.GearBindGroundHasSample = false;
             c.GearHandoffHasPrevAnchor = false;
             c.GearVisualBindHasLastPose = false;
         }
 
-        // Tube model starts at the shoulders: keep the garment at its worn position (no pre-slide) through a
-        // brief bind, then hand off so the tube physics carries the full slide down the body.
-        var slipMax = UseGarmentTube(c)
-            ? 0f
-            : c.GearKeepModelSlot == 1 ? GearBodyVisualBindSlip : GearLegsVisualBindSlip;
+        var slipMax = c.GearTethered ? 0f : c.GearKeepModelSlot == 1 ? GearBodyVisualBindSlip : GearLegsVisualBindSlip;
 
-        // Manual mode: fixed countdown, slip driven by the elapsed fraction (legacy behavior).
-        if (!config.KoStripClothHoldAuto)
-        {
-            if (c.GearVisualBindFramesRemaining <= 0)
-            {
-                // The frame before arming starts by mirroring the live source with zero slip. If the
-                // timer has already expired, re-apply the final slipped garment pose before handing it to
-                // physics; otherwise the rig is born from an unslipped pose and the visible garment snaps.
-                ApplyGarmentBindPose(skel, c, c.GearVisualBindFramesTotal <= 0 ? 0f : slipMax);
-                return false;
-            }
-            var progress = 1f - Math.Clamp(
-                c.GearVisualBindFramesRemaining / (float)Math.Max(1, c.GearVisualBindFramesTotal), 0f, 1f);
-            if (!ApplyGarmentBindPose(skel, c, slipMax * progress * progress))
-            {
-                c.GearVisualBindFramesRemaining = 0;
-                return false;
-            }
-            c.GearVisualBindFramesRemaining -= substepsThisFrame;
-            return true;
-        }
-
-        // Auto mode: release on an event (body settled, or garment slid to the floor), not a timer.
+        // Release on an event (body settled, or garment slid to the floor), not a timer.
         if (!ApplyGarmentBindPose(skel, c, ComputeAutoBindSlip(c, slipMax)))
             return false; // source skeleton gone -> arm now
 
@@ -4346,33 +4229,11 @@ public unsafe class GearDropController : IDisposable
         return true;
     }
 
-    // Slip (garment slide-down, metres) for auto mode. Rest presets slide the full slipMax over the dwell
-    // window (monotonic, only once the body is settling); slide-to-floor accumulates unbounded at a steady
-    // descent speed so the garment keeps sliding until it reaches the ground. Visual-only uses the same
-    // slide, then stays attached instead of handing off to physics.
+    // Slip (garment slide-down, metres): the full slipMax over the dwell window, monotonic, and only once
+    // the body is settling.
     private float ComputeAutoBindSlip(Clone c, float slipMax)
     {
-        if (config.KoStripClothHoldPreset is ClothHoldPresetSlideToFloor or ClothHoldPresetVisualOnly)
-        {
-            var visualOnly = config.KoStripClothHoldPreset == ClothHoldPresetVisualOnly;
-            // Visual-only distance/speed are user-tunable; slide-to-floor keeps its fixed constants.
-            var visualOnlyMaxDrop = MathF.Max(0.05f, config.KoStripClothVisualOnlySlideDistance);
-            if (visualOnly &&
-                (c.GearBindSlip >= visualOnlyMaxDrop || GarmentBindReachedFloor(c)))
-            {
-                return c.GearBindSlip;
-            }
-
-            var easeFrames = visualOnly ? ClothHoldVisualOnlySlideEaseFrames : ClothHoldSlideEaseFrames;
-            var slideSpeed = visualOnly
-                ? MathF.Max(0.005f, config.KoStripClothVisualOnlySlideSpeed)
-                : ClothHoldSlideSpeed;
-            var ease = Math.Clamp(c.GearBindElapsedFrames / easeFrames, 0f, 1f);
-            c.GearBindSlip += slideSpeed * ease * frameDt;
-            return c.GearBindSlip;
-        }
-
-        var dwell = Math.Max(1, ClothHoldRestDwellFrames(config.KoStripClothHoldPreset));
+        var dwell = ClothHoldRestDwellFrames;
         var restProgress = Math.Clamp(c.GearBindRestFrames / (float)dwell, 0f, 1f);
         var target = slipMax * restProgress * restProgress;
         if (target > c.GearBindSlip) c.GearBindSlip = target; // monotonic - never slide back up
@@ -4381,78 +4242,15 @@ public unsafe class GearDropController : IDisposable
 
     private bool ShouldReleaseGarmentBind(Clone c)
     {
-        // Tube: hand off as soon as its own configurable hold has elapsed — the tube physics does the
-        // sliding, so there is no reason to keep the garment stuck to the body (presets don't apply).
-        if (UseGarmentTube(c))
-        {
-            var tubeHoldFrames = Math.Max(1, (int)MathF.Round(config.KoStripGarmentTubeHoldSeconds * 60f));
-            return c.GearBindElapsedFrames >= tubeHoldFrames;
-        }
-
         if (c.GearBindElapsedFrames < ClothHoldMinFrames)
             return false;
 
-        var preset = config.KoStripClothHoldPreset;
-        if (preset == ClothHoldPresetVisualOnly)
-            return false;
-
-        if (c.GearBindElapsedFrames >= ClothHoldCapFrames(preset))
-            return true;
-
-        if (preset == ClothHoldPresetSlideToFloor)
-            return c.GearBindSlip >= ClothHoldSlideMaxDrop || GarmentBindReachedFloor(c);
-
-        return c.GearBindRestFrames >= ClothHoldRestDwellFrames(preset);
+        return c.GearBindElapsedFrames >= ClothHoldNaturalCapFrames ||
+               c.GearBindRestFrames >= ClothHoldRestDwellFrames;
     }
 
-    // Slide-to-floor release test: the garment's lowest point has reached the ground under the anchor.
-    // Re-sample when the corpse is dragged far enough horizontally so the target floor follows slopes.
-    private bool GarmentBindReachedFloor(Clone c)
-    {
-        var p = c.GearBindAnchorWorld;
-        var needsSample = !c.GearBindGroundHasSample || float.IsNegativeInfinity(c.GearBindGroundY);
-        if (!needsSample)
-        {
-            var dx = p.X - c.GearBindGroundSampleX;
-            var dz = p.Z - c.GearBindGroundSampleZ;
-            needsSample = dx * dx + dz * dz >= 0.25f * 0.25f;
-        }
-
-        if (needsSample)
-        {
-            c.GearBindGroundY = BGCollisionModule.RaycastMaterialFilter(
-                new Vector3(p.X, p.Y + 5f, p.Z), new Vector3(0, -1, 0), out var hit, 80f)
-                ? hit.Point.Y : float.NaN;
-            c.GearBindGroundSampleX = p.X;
-            c.GearBindGroundSampleZ = p.Z;
-            c.GearBindGroundHasSample = true;
-            var scale = c.SourceScale.X > 0f ? c.SourceScale.X : 1f;
-            c.GearBindHalf = ComputeGearShapeHalf(BuildGearShapeParts(c.GearKeepModelSlot).Parts) * scale;
-        }
-
-        if (float.IsNaN(c.GearBindGroundY))
-            return false; // no ground found -> rely on the slide-max / cap fallbacks
-
-        var halfY = WorldVerticalHalfExtent(c.GearVisualBindLastRootRot, c.GearBindHalf);
-        return c.GearBindAnchorWorld.Y - halfY <= c.GearBindGroundY + ClothHoldFloorMargin;
-    }
-
-    private static int ClothHoldRestDwellFrames(int preset) => preset switch
-    {
-        ClothHoldPresetQuick => 9,    // ~0.15s
-        ClothHoldPresetClingy => 72,  // ~1.2s
-        ClothHoldPresetVisualOnly => int.MaxValue,
-        _ => 24,                       // Natural ~0.4s
-    };
-
-    private static int ClothHoldCapFrames(int preset) => preset switch
-    {
-        ClothHoldPresetQuick => 180,          // 3s
-        ClothHoldPresetClingy => 1500,        // 25s
-        ClothHoldPresetSlideToFloor => 3600,  // 60s
-        ClothHoldPresetVisualOnly => int.MaxValue,
-        _ => 600,                              // Natural 10s
-    };
+    private const int ClothHoldRestDwellFrames = 24;   // Natural: ~0.4s of rest before release
+    private const int ClothHoldNaturalCapFrames = 600; // Natural: release after 10s regardless
 
     private void ApplyLastGarmentVisualBindPose(Clone c)
     {
@@ -4576,7 +4374,6 @@ public unsafe class GearDropController : IDisposable
         c.GearHandoffHasPrevAnchor = true;
 
         var slippedAnchor = anchorWorld + slipDir * MathF.Max(0f, slip);
-        c.GearBindAnchorWorld = slippedAnchor;
 
         if (liveMirrorRoot)
         {
@@ -5116,21 +4913,6 @@ public unsafe class GearDropController : IDisposable
         if (!IsDeflatableGear(c))
             return;
 
-        if (UseAdvancedGarmentPhysics(c))
-        {
-            if (c.GearArmedFrames <= GearGarmentHandoffFrames)
-                return;
-
-            var nearGround = IsGearNearGroundContact(c, hasGroundStats, averageHeight, lowestHeight);
-            var settledOnGround = nearGround && c.GearRestFrames >= 4;
-            var settledOnSupport = c.GearRestFrames >= 16 && c.GearArmedFrames >= GearGarmentHandoffFrames + 20;
-
-            if (settledOnGround || settledOnSupport)
-                c.GearDeflateFrames = Math.Min(c.GearDeflateFrames + substepsThisFrame, 60);
-
-            return;
-        }
-
         // Deflate only once the piece is resting NEAR the ground (was also firing on any low-velocity
         // frame, e.g. the apex of a launch arc, so a hat could visibly deflate mid-air). Keep a long hard
         // fallback so a piece that never settles still eventually collapses.
@@ -5664,6 +5446,16 @@ public unsafe class GearDropController : IDisposable
         return true;
     }
 
+    private bool TryCapturedModelRot(SkeletonAccess skel, Clone c, string boneName, out Quaternion rot)
+    {
+        rot = Quaternion.Identity;
+        if (c.GearCapById == null) return false;
+        var idx = boneService.ResolveBoneIndex(skel, boneName);
+        if (idx < 0 || !c.GearCapById.TryGetValue(idx, out var cap)) return false;
+        rot = Quaternion.Normalize(cap.R);
+        return true;
+    }
+
     private bool TryCapturedAverageModelPos(SkeletonAccess skel, Clone c, out Vector3 pos, params string[] boneNames)
     {
         pos = Vector3.Zero;
@@ -5980,6 +5772,140 @@ public unsafe class GearDropController : IDisposable
         var cb = (CharacterBase*)drawObj;
         if (cb->Models == null || c.GearKeepModelSlot >= cb->SlotCount) return null;
         return cb->Models[c.GearKeepModelSlot];
+    }
+
+    internal bool IsGearDropSourceUnchanged(GearDropOperation operation)
+    {
+        var clone = clones.Find(c => ReferenceEquals(c.GearOperation, operation));
+        // Any source (the player, an ally, an enemy); nothing is read once the session is gone.
+        if (clone == null || clone.SourceAddress == nint.Zero || objectTable.LocalPlayer == null) return false;
+        var draw = ((GameObject*)clone.SourceAddress)->DrawObject;
+        if (draw == null) return false;
+        var cb = (CharacterBase*)draw;
+        if (cb->Models == null || clone.GearKeepModelSlot >= cb->SlotCount) return false;
+        var actual = GetModelAppearanceSignature(cb->Models[clone.GearKeepModelSlot]);
+        return actual != null && string.Equals(actual, clone.GearExpectedAppearanceSignature, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Bones only a humanoid skeleton carries: thumbs, the weapon attach point and the upper chest. A
+    // quadruped's front legs are also j_ude_*, so the generic signature alone does not tell them apart.
+    private static readonly string[] ArmorHumanoidBones = { "j_oya_a_l", "j_oya_a_r", "n_buki_r", "j_sebo_c" };
+
+    /// <summary>
+    /// Can armour come off this actor the way it comes off the player? A human draw object (demihumans
+    /// and monsters have no equipment slots to strip, and a demihuman has no body under its gear), a
+    /// humanoid skeleton, and at least one real piece of equipment on head, body, hands, legs or feet.
+    /// </summary>
+    internal bool CanDetachArmorFrom(nint address)
+    {
+        if (address == nint.Zero || objectTable.LocalPlayer == null) return false;
+        var draw = ((GameObject*)address)->DrawObject;
+        if (draw == null) return false;
+        var cb = (CharacterBase*)draw;
+        if (cb->GetModelType() != CharacterBase.ModelType.Human) return false;
+
+        var skelN = boneService.TryGetSkeleton(address);
+        if (skelN == null || !IsHumanoidSkeleton(skelN.Value)) return false;
+        foreach (var bone in ArmorHumanoidBones)
+            if (boneService.ResolveBoneIndex(skelN.Value, bone) < 0)
+                return false;
+
+        for (var slot = 0; slot < 5; slot++)
+            if (HasEquipmentInSlot(address, slot))
+                return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Is the actor that stood at <paramref name="address"/> (table slot <paramref name="objectIndex"/>,
+    /// entity <paramref name="entityId"/>) still there? Asked through the object table, so a despawned
+    /// actor's freed memory is never read.
+    /// </summary>
+    internal bool IsSameLiveActor(nint address, uint objectIndex, uint entityId)
+    {
+        if (address == nint.Zero || objectTable.LocalPlayer == null) return false;
+        IGameObject? live;
+        try { live = objectTable[(int)objectIndex]; }
+        catch { return false; }
+        return live != null && live.Address == address && ((GameObject*)address)->EntityId == entityId &&
+               ((GameObject*)address)->DrawObject != null;
+    }
+
+    /// <summary>Does this human draw a real equipment model (not the bare body) in model slot <paramref name="modelSlot"/>?</summary>
+    internal bool HasEquipmentInSlot(nint address, int modelSlot)
+    {
+        if (address == nint.Zero) return false;
+        var draw = ((GameObject*)address)->DrawObject;
+        if (draw == null) return false;
+        var cb = (CharacterBase*)draw;
+        if (cb->GetModelType() != CharacterBase.ModelType.Human) return false;
+        if (cb->Models == null || modelSlot < 0 || modelSlot >= cb->SlotCount || cb->Models[modelSlot] == null) return false;
+        var human = (Human*)cb;
+        return modelSlot < human->EquipmentModels.Length && human->EquipmentModels[modelSlot].Id != 0;
+    }
+
+    /// <summary>
+    /// Keep at most <paramref name="keep"/> dropped pieces from actors other than the player, retiring
+    /// the oldest first (already-dropped pieces before ones still being prepared). Each piece is its own
+    /// physics body; this bounds what a big battle can pile up. Returns how many were retired.
+    /// </summary>
+    internal int RetireOldestOthersGearPieces(int keep)
+    {
+        var count = 0;
+        foreach (var c in clones)
+            if (!c.IsPlayerControlledSource && c.GearKeepModelSlot >= 0)
+                count++;
+
+        var retired = 0;
+        while (count > Math.Max(0, keep))
+        {
+            var victim = -1;
+            for (var i = 0; i < clones.Count; i++)
+            {
+                var c = clones[i];
+                if (c.IsPlayerControlledSource || c.GearKeepModelSlot < 0) continue;
+                if (victim < 0) { victim = i; continue; }
+                var best = clones[victim];
+                var committed = c.GearOperation is not { IsCommitted: false };
+                var bestCommitted = best.GearOperation is not { IsCommitted: false };
+                if ((committed && !bestCommitted) || (committed == bestCommitted && c.CreatedSeq < best.CreatedSeq))
+                    victim = i;
+            }
+            if (victim < 0) break;
+            DespawnClone(clones[victim]);
+            clones.RemoveAt(victim);
+            count--;
+            retired++;
+        }
+        return retired;
+    }
+
+    /// <summary>
+    /// Identify the actually rendered equipment model, including its material variant. The model
+    /// path alone is insufficient because multiple equipment variants can share the same .mdl and
+    /// differ only in their material paths.
+    /// </summary>
+    private static string? GetModelAppearanceSignature(RenderModel* model)
+    {
+        if (model == null || model->ModelResourceHandle == null)
+            return null;
+
+        var modelPath = model->ModelResourceHandle->FileName.ToString();
+        if (string.IsNullOrEmpty(modelPath))
+            return null;
+
+        var signature = new StringBuilder(modelPath.Length + model->MaterialCount * 48);
+        signature.Append(modelPath).Append('|').Append(model->MaterialCount);
+        for (var i = 0; i < model->MaterialCount; i++)
+        {
+            signature.Append('|').Append(i).Append(':');
+            var material = model->Materials != null ? model->Materials[i] : null;
+            var resource = material != null ? material->MaterialResourceHandle : null;
+            if (resource != null)
+                signature.Append(resource->FileName.ToString());
+        }
+
+        return signature.ToString();
     }
 
     private void HideSkinMaterials(Clone c)
@@ -6958,12 +6884,7 @@ public unsafe class GearDropController : IDisposable
         }
     }
 
-    private RagdollController.RagdollBoneDef[] GetRagdollBoneDefs()
-    {
-        if (config.RagdollBoneConfigs.Count > 0)
-            return RagdollController.BuildBoneDefsFromConfigs(config.RagdollBoneConfigs.ToArray());
-        return RagdollController.DefaultBoneDefs;
-    }
+    private static RagdollController.RagdollBoneDef[] GetRagdollBoneDefs() => RagdollController.DefaultBoneDefs;
 
     private bool IsHumanoidSkeleton(SkeletonAccess skel)
     {
@@ -7064,7 +6985,7 @@ public unsafe class GearDropController : IDisposable
                 Joint = RagdollController.JointType.Ball,
                 TwistMinAngle = -0.35f,
                 TwistMaxAngle = 0.35f,
-                AnatomicalRole = RagdollController.AnatomicalRole.Generic,
+                AnatomicalRole = SkeletonBoneRole.Generic,
                 ColliderShape = RagdollController.RagdollColliderShape.Capsule,
                 BoxHalfExtents = new Vector3(radius, segLen * 0.45f, radius),
             });
@@ -7203,18 +7124,18 @@ public unsafe class GearDropController : IDisposable
             CapsuleRadius = 0.08f,
             CapsuleHalfLength = 0.04f,
             Mass = 3.5f,
-            AnatomicalRole = RagdollController.AnatomicalRole.Head,
+            AnatomicalRole = SkeletonBoneRole.Head,
         };
     }
 
-    private static bool IsLimbRigRole(RagdollController.AnatomicalRole role)
-        => role is RagdollController.AnatomicalRole.Shoulder
-            or RagdollController.AnatomicalRole.Elbow
-            or RagdollController.AnatomicalRole.Hand
-            or RagdollController.AnatomicalRole.Hip
-            or RagdollController.AnatomicalRole.Knee
-            or RagdollController.AnatomicalRole.Ankle
-            or RagdollController.AnatomicalRole.Foot;
+    private static bool IsLimbRigRole(SkeletonBoneRole role)
+        => role is SkeletonBoneRole.Shoulder
+            or SkeletonBoneRole.Elbow
+            or SkeletonBoneRole.Hand
+            or SkeletonBoneRole.Hip
+            or SkeletonBoneRole.Knee
+            or SkeletonBoneRole.Ankle
+            or SkeletonBoneRole.Foot;
 
     private static string? FindSelectedChild(string parentName, List<RagdollController.RagdollBoneDef> defs)
     {
@@ -7266,17 +7187,17 @@ public unsafe class GearDropController : IDisposable
         return simulation!.Shapes.Add(capsule);
     }
 
-    private static float RigVolumeScale(RagdollController.AnatomicalRole role)
-        => role is RagdollController.AnatomicalRole.Shoulder
-            or RagdollController.AnatomicalRole.Elbow
-            or RagdollController.AnatomicalRole.Hand
+    private static float RigVolumeScale(SkeletonBoneRole role)
+        => role is SkeletonBoneRole.Shoulder
+            or SkeletonBoneRole.Elbow
+            or SkeletonBoneRole.Hand
             ? 1.55f
             : 1.35f;
 
-    private static float MinRigRadius(RagdollController.AnatomicalRole role)
-        => role is RagdollController.AnatomicalRole.Shoulder
-            or RagdollController.AnatomicalRole.Elbow
-            or RagdollController.AnatomicalRole.Hand
+    private static float MinRigRadius(SkeletonBoneRole role)
+        => role is SkeletonBoneRole.Shoulder
+            or SkeletonBoneRole.Elbow
+            or SkeletonBoneRole.Hand
             ? 0.038f
             : 0.045f;
 
@@ -7376,22 +7297,79 @@ public unsafe class GearDropController : IDisposable
 
     private void ApplyDeferredGlamour(Clone c)
     {
-        if (c.GlamourBase64 == null || c.GlamourAttemptsLeft <= 0) return;
-        if (c.GlamourFramesUntil > 0) { c.GlamourFramesUntil--; return; }
-        if (c.GlamourFramesUntil == 0)
+        if (c.GlamourBase64 == null || c.GlamourSyncFailed) return;
+
+        var obj = (GameObject*)c.Chara;
+        var drawObject = (nint)obj->DrawObject;
+        if (c.GlamourApplyAccepted && drawObject != nint.Zero)
         {
-            var objectIndex = (int)((GameObject*)c.Chara)->ObjectIndex;
+            if (drawObject != c.GlamourObservedDrawObject)
+            {
+                // Race/body/face changes rebuild the DrawObject asynchronously after ApplyState has
+                // already returned success. Start the stability window again on the replacement.
+                c.GlamourObservedDrawObject = drawObject;
+                c.GlamourStableDrawFrames = 0;
+            }
+            else
+            {
+                c.GlamourStableDrawFrames++;
+            }
+
+            if (IsDeferredGlamourReady(c))
+            {
+                c.GlamourBase64 = null;
+                c.SettleFrames = Math.Max(c.SettleFrames, 8);
+                log.Info($"Dismember: glamour synchronized idx={obj->ObjectIndex}");
+                return;
+            }
+        }
+
+        if (c.GlamourFramesUntil > 0) { c.GlamourFramesUntil--; return; }
+        if (c.GlamourFramesUntil <= 0 && c.GlamourAttemptsLeft > 0)
+        {
+            var objectIndex = (int)obj->ObjectIndex;
             var ok = glamourerIpc.ApplyStateBase64(c.GlamourBase64, objectIndex);
             c.GlamourAttemptsLeft--;
             if (ok)
             {
-                c.GlamourBase64 = null;
-                if (!c.Armed)
-                    c.SettleFrames = Math.Max(c.SettleFrames, 6);
-                log.Info($"Dismember: glamour applied idx={objectIndex}");
+                if (!c.GlamourApplyAccepted)
+                {
+                    c.GlamourApplyAccepted = true;
+                    c.GlamourObservedDrawObject = (nint)obj->DrawObject;
+                    c.GlamourStableDrawFrames = 0;
+                }
+                // Re-apply while waiting. Once the asynchronous redraw has installed its new
+                // DrawObject, a subsequent application updates that final object in-place.
+                c.GlamourFramesUntil = c.GlamourAttemptsLeft > 0
+                    ? GlamourRetryFrames
+                    : GlamourFinalGraceFrames;
             }
-            else c.GlamourFramesUntil = 5; // retry
+            else c.GlamourFramesUntil = GlamourRetryFrames;
         }
+
+        if (c.GlamourAttemptsLeft <= 0 && c.GlamourFramesUntil <= 0 && !IsDeferredGlamourReady(c))
+        {
+            c.GlamourSyncFailed = true;
+            log.Warning($"Dismember: glamour did not reach the rendered clone idx={obj->ObjectIndex}; " +
+                $"slot={c.GearKeepModelSlot}, accepted={c.GlamourApplyAccepted}, stableFrames={c.GlamourStableDrawFrames}; " +
+                $"expected={c.GearExpectedAppearanceSignature}; actual={GetModelAppearanceSignature(GetKeptModel(c))}; retiring clone");
+        }
+    }
+
+    private bool IsDeferredGlamourReady(Clone c)
+    {
+        if (!c.GlamourApplyAccepted || c.GlamourStableDrawFrames < GlamourDrawStableFrames)
+            return false;
+
+        if (c.GearKeepModelSlot >= 0 && !string.IsNullOrEmpty(c.GearExpectedAppearanceSignature))
+        {
+            var actual = GetModelAppearanceSignature(GetKeptModel(c));
+            return string.Equals(actual, c.GearExpectedAppearanceSignature, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Limb clones do not have a single equipment slot to verify. Give an asynchronous redraw a
+        // wider quiet window, then let the existing skeleton compatibility checks validate the result.
+        return c.GlamourStableDrawFrames >= GlamourFallbackStableFrames;
     }
 
     private static bool IsHeadLimb(string limbRootBone)
@@ -7551,9 +7529,14 @@ public unsafe class GearDropController : IDisposable
         return -1;
     }
 
-    // Restore the clone's nulled model/material pointers (so the game's destructor frees them)
-    // and delete the actor. Only safe to call while the session is alive and no zone transition
-    // is tearing down local objects — callers must check worldAlive first.
+    // Clones whose native teardown (restore the hidden pointers, delete the actor) had to wait because an area change
+    // was in progress when they were despawned. Retried from the render frame once the world is safe again. Their
+    // allocatedIndices entry stays until then, so the slot is not handed to a new clone while the old actor may still
+    // be in the object table (RagdollSystem c9e0037).
+    private readonly List<Clone> deferredNativeDespawns = new();
+
+    /// <summary>Restores the clone's nulled model / material pointers (so the game's destructor frees them) and deletes
+    /// the actor. Only while <see cref="Core.AreaChange.WorldSafeForNativeWrites"/>.</summary>
     private void FinishNativeDespawn(Clone c)
     {
         if (c.GearHiddenMaterials != null) RestoreHiddenMaterials(c);
@@ -7567,28 +7550,37 @@ public unsafe class GearDropController : IDisposable
         }
     }
 
-    private static bool WorldSafeForNativeTouch() =>
-        Core.Services.ObjectTable.LocalPlayer != null
-        && !Core.Services.Condition[ConditionFlag.BetweenAreas]
-        && !Core.Services.Condition[ConditionFlag.BetweenAreas51];
-
-    /// <summary>Retries native teardown for clones deferred by DespawnClone. Called every frame.</summary>
+    /// <summary>The native teardown of clones despawned during an area change, once the world is safe. A clone whose slot
+    /// no longer holds it (the game removed it with the area) is only forgotten: nothing of it is touched.</summary>
     private void ProcessDeferredNativeDespawns()
     {
-        if (deferredNativeDespawns.Count == 0 || !WorldSafeForNativeTouch()) return;
+        if (deferredNativeDespawns.Count == 0 || !Core.AreaChange.WorldSafeForNativeWrites) return;
 
+        var clientObjMgr = ClientObjectManager.Instance();
+        int finished = 0, gone = 0;
         foreach (var c in deferredNativeDespawns)
         {
-            try { FinishNativeDespawn(c); }
-            catch (Exception ex) { log.Warning(ex, $"Dismember: deferred despawn clone idx={c.ObjectIndex} failed"); }
+            try
+            {
+                var stillOurs = clientObjMgr != null && c.ObjectIndex >= 0 && c.Chara != null &&
+                                (nint)clientObjMgr->GetObjectByIndex((ushort)c.ObjectIndex) == (nint)c.Chara;
+                if (stillOurs) { FinishNativeDespawn(c); finished++; }
+                else gone++;
+            }
+            catch (Exception ex)
+            {
+                log.Warning(ex, $"Dismember: deferred despawn clone idx={c.ObjectIndex} failed");
+            }
             allocatedIndices.Remove(c.ObjectIndex);
             CooldownCloneSlot(c.ObjectIndex);
         }
+        log.Info($"Ragdoll: area change over — {finished} deferred clone(s) deleted, {gone} already gone with the area");
         deferredNativeDespawns.Clear();
     }
 
     private void DespawnClone(Clone c)
     {
+        c.GearOperation?.Cancel();
         var deferred = false;
         try
         {
@@ -7598,6 +7590,7 @@ public unsafe class GearDropController : IDisposable
                 if (c.Body.HasValue)
                 {
                     gearDynamicBodyHandles.Remove(c.Body.Value.Value);
+                    gearNoBodyContactHandles.Remove(c.Body.Value.Value);
                     RemoveConstraintsOnBody(c.Body.Value);
                     simulation.Bodies.Remove(c.Body.Value);
                 }
@@ -7629,22 +7622,21 @@ public unsafe class GearDropController : IDisposable
             c.GearRagdollRig = null;
             c.GearGarmentRig = null;
 
-            // Only touch the clone's draw-object memory (and delete the actor) while the session
-            // is alive and no zone transition is tearing down local objects. At logout/shutdown,
-            // and during a territory change (teleport/return), the game frees draw objects out
-            // from under us before our cleanup runs, and the restore walk (GetKeptModel →
-            // Materials) on the freed model is an uncatchable AV — it produced a crash dump from
-            // exactly this line during HandleLoggedOut, and again via TaskManager.ExecuteAllTasks
-            // after a mid-ragdoll territory change. If it's unsafe right now, defer the native
-            // teardown to a later, safe frame (ProcessDeferredNativeDespawns, drained from
-            // OnRenderFrame) instead of abandoning the actor outright — leaving it
-            // undeleted-but-forgotten orphans a half-torn-down GameObject in the object table
-            // indefinitely, which is its own delayed-crash hazard (e.g. another plugin's resource
-            // reload later touching its nulled model/material slots).
-            if (!WorldSafeForNativeTouch())
+            // Only touch the clone's draw-object memory (and delete the actor) while the session is alive and no
+            // area change is tearing objects down. At logout and shutdown the game frees the draw objects before our
+            // cleanup runs, and the restore walk (GetKeptModel → Materials) on the freed model is an uncatchable AV —
+            // it produced a crash dump from exactly this line during HandleLoggedOut; during a teleport / Return
+            // LocalPlayer stays non-null while the same happens (RagdollSystem 37424b7). During an area change the
+            // teardown waits for a safe frame (ProcessDeferredNativeDespawns) rather than leaving a half-torn-down
+            // actor in the object table; at logout / close the game frees everything itself.
+            if (!Core.AreaChange.WorldSafeForNativeWrites)
             {
-                deferred = true;
-                deferredNativeDespawns.Add(c);
+                if (Core.AreaChange.InProgress && c.ObjectIndex >= 0)
+                {
+                    deferred = true;
+                    deferredNativeDespawns.Add(c);
+                    Core.AreaChange.NoteSkipped("clone teardown deferred to a safe frame");
+                }
                 return;
             }
 
@@ -7895,20 +7887,23 @@ public unsafe class GearDropController : IDisposable
                 ConnectedPairs = connectedPairs,
                 ExternalDynamicBodies = gearDynamicBodyHandles,
                 ExternalRigDynamicBodies = gearRigDynamicBodyHandles,
+                ExternalRigNoRagdollContactBodies = gearNoBodyContactHandles,
                 ExternalRigConnectedPairs = gearRigConnectedPairs,
-                Friction = config.RagdollFriction,
-                Config = config,
+                Friction = RagdollTuning.Friction,
+                Config = contactSettings,
                 RestrictedStatics = restrictedStaticHandles,
                 AllowedDynamicBodiesForRestrictedStatics = pcCollisionBodyHandles,
             },
             // Stronger damping than weapons (0.97/0.92) so limbs tumble a bit then settle, not roll far.
-            new WeaponDropPoseIntegratorCallbacks(new Vector3(0, -config.RagdollGravity, 0), 0.93f, 0.84f),
+            new WeaponDropPoseIntegratorCallbacks(new Vector3(0, -RagdollTuning.Gravity, 0), 0.93f, 0.84f),
             new SolveDescription(4, 1));
+        // The mesh pair task asks for the quality inside the narrow phase: the same copy, not the Configuration.
+        CollisionWorkBudget.Register(simulation.NarrowPhase.CollisionTaskRegistry, () => contactSettings.RagdollMeshContactQuality);
 
         var shape = new Capsule(LimbRadius, LimbHalfLength * 2f);
         limbShapeIndex = simulation.Shapes.Add(shape);
         limbInertia = shape.ComputeInertia(LimbMass);
-        log.Info("GearDropController: simulation created");
+        log.Info("DismembermentController: simulation created");
     }
 
     private void DestroySimulation()
@@ -7919,6 +7914,7 @@ public unsafe class GearDropController : IDisposable
         pcCollisionBodyHandles.Clear();
         gearDynamicBodyHandles.Clear();
         gearRigDynamicBodyHandles.Clear();
+        gearNoBodyContactHandles.Clear();
         gearRigConnectedPairs.Clear();
         pcNpcCollisionStates.Clear();
         pcNpcCollisionAddresses.Clear();
@@ -7930,58 +7926,8 @@ public unsafe class GearDropController : IDisposable
     public void Dispose()
     {
         boneService.OnRenderFrame -= OnRenderFrame;
+        boneService.OnFinalPoseModifiers -= HideSeparatedPartsOnBodies;
         RemoveAll();
         DestroySimulation();
-    }
-}
-
-// --- BEPU pose integrator, copied verbatim from WeaponDropController.cs (same repo) ---
-// since gear drop reuses the same simple gravity+damping integrator for its own local
-// simulation and this standalone build does not carry WeaponDropController.
-struct WeaponDropPoseIntegratorCallbacks : IPoseIntegratorCallbacks
-{
-    private Vector3 gravity;
-    private float linearDamping;
-    private float angularDamping;
-    private Vector3Wide gravityDt;
-    private Vector<float> linearDampingDt;
-    private Vector<float> angularDampingDt;
-
-    public readonly AngularIntegrationMode AngularIntegrationMode => AngularIntegrationMode.Nonconserving;
-    public readonly bool AllowSubstepsForUnconstrainedBodies => false;
-    public readonly bool IntegrateVelocityForKinematics => false;
-
-    public WeaponDropPoseIntegratorCallbacks(Vector3 gravity, float linearDamping, float angularDamping)
-    {
-        this.gravity = gravity;
-        this.linearDamping = linearDamping;
-        this.angularDamping = angularDamping;
-        this.gravityDt = default;
-        this.linearDampingDt = default;
-        this.angularDampingDt = default;
-    }
-
-    public void Initialize(BepuSimulation simulation) { }
-
-    public void PrepareForIntegration(float dt)
-    {
-        gravityDt.X = new Vector<float>(gravity.X * dt);
-        gravityDt.Y = new Vector<float>(gravity.Y * dt);
-        gravityDt.Z = new Vector<float>(gravity.Z * dt);
-        linearDampingDt  = new Vector<float>(MathF.Pow(linearDamping,  dt * 60f));
-        angularDampingDt = new Vector<float>(MathF.Pow(angularDamping, dt * 60f));
-    }
-
-    public void IntegrateVelocity(
-        Vector<int> bodyIndices, Vector3Wide position, QuaternionWide orientation,
-        BodyInertiaWide localInertia, Vector<int> integrationMask, int workerIndex,
-        Vector<float> dt, ref BodyVelocityWide velocity)
-    {
-        velocity.Linear.X = (velocity.Linear.X + gravityDt.X) * linearDampingDt;
-        velocity.Linear.Y = (velocity.Linear.Y + gravityDt.Y) * linearDampingDt;
-        velocity.Linear.Z = (velocity.Linear.Z + gravityDt.Z) * linearDampingDt;
-        velocity.Angular.X *= angularDampingDt;
-        velocity.Angular.Y *= angularDampingDt;
-        velocity.Angular.Z *= angularDampingDt;
     }
 }

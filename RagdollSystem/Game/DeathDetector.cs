@@ -33,11 +33,15 @@ public class DeathDetector : IDisposable
     /// <summary>Fired when a BattleNpc's HP transitions from >0 to 0. Args: (address, gameObjectId)</summary>
     public event Action<nint, uint>? OnNpcDeath;
 
-    public DeathDetector(IClientState clientState, IObjectTable objectTable, IPluginLog log)
+    // The plugin's own clones (dropped armour pieces) are battle characters too; their HP means nothing.
+    private readonly Func<nint, bool> ignore;
+
+    public DeathDetector(IClientState clientState, IObjectTable objectTable, IPluginLog log, Func<nint, bool> ignore)
     {
         this.clientState = clientState;
         this.objectTable = objectTable;
         this.log = log;
+        this.ignore = ignore;
     }
 
     /// <summary>
@@ -94,7 +98,7 @@ public class DeathDetector : IDisposable
                 continue;
 
             var battleNpc = obj as IBattleNpc;
-            if (battleNpc == null) continue;
+            if (battleNpc == null || ignore(obj.Address)) continue;
 
             var id = obj.GameObjectId;
             seenIds.Add((uint)id);

@@ -1,6 +1,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// Synced from FFXIV-CombatSimulator (CombatSimulator/Integration/GlamourerIpc.cs) by tools/Sync-FromCombatSim.ps1: edit it there, not here.
 
 using System;
 using System.Collections.Generic;

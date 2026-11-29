@@ -2,9 +2,18 @@
   "version": 1,
   "dependencies": {
     "net10.0-windows7.0": {
+      "AdvancedRagdoll": {
+        "type": "Direct",
+        "requested": "[0.1.0-beta.7, )",
+        "resolved": "0.1.0-beta.7",
+        "contentHash": "b/2ZrYPUHNLYAuyl50eVV/61aNCb4++UQ/zFGDQJnuo+DCjfNqNWKpuzNPSK0+wA2kW+oSPhaAkkbENgRwz1Dw==",
+        "dependencies": {
+          "BepuPhysics": "[2.5.0-beta.22]"
+        }
+      },
       "BepuPhysics": {
         "type": "Direct",
-        "requested": "[2.5.0-beta.22, )",
+        "requested": "[2.5.0-beta.22, 2.5.0-beta.22]",
         "resolved": "2.5.0-beta.22",
         "contentHash": "5IUdt8tI+B3NmlzgZYF+j1s83rtLlZ8U6Wwodgd+yu7IC5PqYCcJYFyhordZS3VKBJNbGrjyxGV00s6RSFsqPg==",
         "dependencies": {

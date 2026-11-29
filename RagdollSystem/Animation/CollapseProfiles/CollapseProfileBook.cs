@@ -1,6 +1,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// Synced from FFXIV-CombatSimulator (CombatSimulator/Animation/CollapseProfiles/CollapseProfileBook.cs) by tools/Sync-FromCombatSim.ps1: edit it there, not here.
 
 using System;
 using System.Collections.Generic;
@@ -8,13 +9,14 @@ using System.IO;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Dalamud.Plugin.Services;
+using AdvancedRagdoll.CollapseProfiles;
+using AdvancedRagdoll.Hosting;
 
 namespace RagdollSystem.Animation.CollapseProfiles;
 
-public sealed class CollapseProfileBook
+internal sealed class CollapseProfileBook : ICollapseProfileSource
 {
-    private readonly IPluginLog log;
+    private readonly IRagdollLog log;
     private List<CollapseProfile>? profiles;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -23,7 +25,7 @@ public sealed class CollapseProfileBook
         Converters = { new JsonStringEnumConverter() },
     };
 
-    public CollapseProfileBook(IPluginLog log)
+    public CollapseProfileBook(IRagdollLog log)
     {
         this.log = log;
     }
